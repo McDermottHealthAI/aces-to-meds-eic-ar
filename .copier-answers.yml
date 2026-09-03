@@ -1,0 +1,12 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: copier-migration
+_src_path: gh:McDermottHealthAI/MHAL-template
+author_email: mattmcdermott8@gmail.com
+author_name: Matthew McDermott
+github_org: McDermottHealthAI
+github_repo: aces-to-meds-eic-ar
+license: MIT
+package_description: Convert future-only ACES task configurations into MEDS-EIC-AR zero-shot generation queries and decode MEDS-EIC-AR inference outputs into MEDS predictions.
+package_name: aces_to_meds_eic_ar
+pypi_name: aces-to-meds-eic-ar
+python_version: "3.12"

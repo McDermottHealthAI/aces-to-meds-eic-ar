@@ -17,11 +17,27 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+  "aces-relaxations",
+  "es-aces>=0.7.3",
+  "hydra-core~=1.3.2",
+  "meds~=0.4.1",
+  "omegaconf",
+  "polars",
 ]
+
+[project.scripts]
+ACES_to_MEDS_EIC_AR_encode = "aces_to_meds_eic_ar.__main__:encode_cli"
+ACES_to_MEDS_EIC_AR_decode = "aces_to_meds_eic_ar.__main__:decode_cli"
+
+[tool.uv.sources]
+aces-relaxations = { git = "https://github.com/McDermottHealthAI/aces-relaxations.git" }
+
+[tool.setuptools.package-data]
+aces_to_meds_eic_ar = ["configs/*.yaml"]
 
 [dependency-groups]
 dev = [
-  "pre-commit", "pytest", "pytest-cov", "pretty-print-directory",
+  "pre-commit", "pytest", "pytest-cov", "pretty-print-directory", "yaml_to_disk",
   # Keep this pin in sync with the `ruff-pre-commit` rev in
   # .pre-commit-config.yaml. If the two drift, `uv run ruff format` and the
   # pre-commit hook can disagree and fight over the same files.
@@ -79,7 +95,7 @@ select = [
 "test_*" = ["DTZ001"]  # Ignore datetimez in test files
 
 [tool.ruff.lint.pep8-naming]
-extend-ignore-names = ["*MEDS*", "*NRT*", "D", "L"] # "D" is used for distributions/datasets
+extend-ignore-names = ["*MEDS*", "*ACES*", "*NRT*", "D", "L"] # "D" is used for distributions/datasets
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

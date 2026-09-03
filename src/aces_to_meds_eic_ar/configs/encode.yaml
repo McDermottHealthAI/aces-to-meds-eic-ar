@@ -1,0 +1,19 @@
+# Encode an ACES task over an index into the model's query format.
+task:
+  criteria_fp: ??? # Path to the ACES task criteria YAML.
+  predicates_fp: null # Optional path to a separate ACES predicates YAML.
+model_dir: ??? # Directory holding the trained model's artifacts.
+index_fp: ??? # Parquet file of (subject_id, prediction_time[, boolean_value]) rows.
+output_dir: ??? # Directory to write the encoded query into.
+
+# Relaxations applied before translation, by name. `true` applies defaults; a mapping passes parameters.
+relaxations:
+  remove_all_criteria: false
+  simplify_constraints: false
+  collapse_temporal_gap_windows: false
+  remove_post_label_windows: false
+
+hydra:
+  run:
+    dir: ${output_dir}/.logs/encode/${now:%Y-%m-%d_%H-%M-%S}
+  output_subdir: null
