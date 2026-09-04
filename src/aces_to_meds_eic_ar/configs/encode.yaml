@@ -1,17 +1,14 @@
-# Encode an ACES task over an index into the model's query format.
+# Encode an ACES task over an index into a MEDS-EIC-AR generation request.
 task:
   criteria_fp: ??? # Path to the ACES task criteria YAML.
   predicates_fp: null # Optional path to a separate ACES predicates YAML.
-model_dir: ??? # Directory holding the trained model's artifacts.
+model_dir: ??? # Directory holding metadata.json (vocabulary) or the tensorized dataset's codes.parquet.
 index_fp: ??? # Parquet file of (subject_id, prediction_time[, boolean_value]) rows.
-output_dir: ??? # Directory to write the encoded query into.
+output_dir: ??? # Directory to write the bundle into; point MEICAR's datamodule.task_labels_dir at its task_labels/.
 
-# Relaxations applied before translation, by name. `true` applies defaults; a mapping passes parameters.
-relaxations:
-  remove_all_criteria: false
-  simplify_constraints: false
-  collapse_temporal_gap_windows: false
-  remove_post_label_windows: false
+n_trajectories: 20 # Trajectories to generate per index row (recorded for the generation step).
+n_code_samples: 16 # Code samples per trajectory for predicates that match no vocabulary code.
+seed: 0
 
 hydra:
   run:
