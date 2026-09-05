@@ -11,7 +11,7 @@ trained model directory (``best_model.ckpt`` + ``config.yaml``). The script:
 
 Usage:
   python meicar_run_bundle.py --bundle BUNDLE --model-dir MODEL_DIR --meicar-cmd CMD \
-      [--split held_out] [--n-samples N] [--max-new-tokens M] [--extra hydra.overrides ...]
+      [--splits held_out,...] [--n-samples N] [--max-new-tokens M] [hydra overrides ...]
 """
 
 import argparse
@@ -46,11 +46,14 @@ def main() -> None:
     ap.add_argument("--bundle", required=True)
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--meicar-cmd", required=True, help="path to MEICAR_generate_trajectories")
-    ap.add_argument("--split", default="held_out")
+    ap.add_argument("--splits", default="held_out", help="comma list; rows are routed to their split")
+    ap.add_argument("--meds-data-dir", default=None,
+                    help="raw MEDS data root (data/<split>/*.parquet) used to route index rows to splits; "
+                    "required when more than one split is given")
     ap.add_argument("--n-samples", type=int, default=None, help="override the bundle's n_samples")
     ap.add_argument("--max-new-tokens", type=int, default=None, help="rolling-generation budget")
-    ap.add_argument("--extra", nargs="*", default=[], help="extra hydra overrides")
-    args = ap.parse_args()
+    args, extra = ap.parse_known_args()
+    args.extra = [a for a in extra if a != "--"]  # unrecognized args pass through as hydra overrides
 
     bundle = Path(args.bundle)
     request_fp = bundle / "request.json"
@@ -58,6 +61,7 @@ def main() -> None:
     index = pl.read_parquet(bundle / "index.parquet")
     n_samples = args.n_samples or query.get("n_samples", 16)
 
+    splits = [sp.strip() for sp in args.splits.split(",") if sp.strip()]
     with tempfile.TemporaryDirectory() as tmp:
         labels_dir = Path(tmp) / "task_labels"
         labels_dir.mkdir()
@@ -66,18 +70,37 @@ def main() -> None:
             "prediction_time",
             pl.lit(False).alias("boolean_value"),  # placeholder; generation only uses the time
         )
-        labels.write_parquet(labels_dir / f"{args.split}.parquet")
+        if len(splits) == 1:
+            labels.write_parquet(labels_dir / f"{splits[0]}.parquet")
+        else:
+            if not args.meds_data_dir:
+                sys.exit("--meds-data-dir is required with multiple splits (to route rows to splits)")
+            for sp in splits:
+                members = pl.concat(
+                    [
+                        pl.scan_parquet(f).select("subject_id").unique()
+                        for f in sorted((Path(args.meds_data_dir) / "data" / sp).glob("*.parquet"))
+                    ]
+                ).collect()["subject_id"]
+                labels.filter(pl.col("subject_id").is_in(members)).write_parquet(
+                    labels_dir / f"{sp}.parquet"
+                )
 
         out_dir = Path(tmp) / "generated"
+        split_list = ",".join(splits)
+        # hydra flags (--config-name=...) must precede positional overrides
+        flag_extras = [a for a in args.extra if a.startswith("-")]
+        override_extras = [a for a in args.extra if not a.startswith("-")]
         cmd = [
             args.meicar_cmd,
+            *flag_extras,
             f"model_initialization_dir={args.model_dir}",
             f"output_dir={out_dir}",
             f"datamodule.config.task_labels_dir={labels_dir}",
             f"inference.N_trajectories_per_task_sample={n_samples}",
-            f"inference.generate_for_splits=[{args.split}]",
+            f"inference.generate_for_splits=[{split_list}]",
             "do_overwrite=True",
-            *args.extra,
+            *override_extras,
         ]
         if args.max_new_tokens:
             cmd.append(f"rolling_generation.max_new_tokens={args.max_new_tokens}")
@@ -94,8 +117,14 @@ def main() -> None:
             shutil.rmtree(traj_dir)
         traj_dir.mkdir()
         moved = 0
-        for fp in sorted((out_dir / args.split).glob("*.parquet")):
-            shutil.move(str(fp), traj_dir / fp.name)
+        by_idx: dict[str, list[Path]] = {}
+        for sp in splits:
+            for fp in sorted((out_dir / sp).glob("*.parquet")):
+                by_idx.setdefault(fp.name, []).append(fp)
+        for name, fps in sorted(by_idx.items()):
+            pl.concat([pl.read_parquet(f) for f in fps], how="vertical_relaxed").write_parquet(
+                traj_dir / name
+            )
             moved += 1
 
     stats = {
