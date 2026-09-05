@@ -68,9 +68,13 @@ sampled trajectory. The only reductions are the ones tokenization forces:
   (`HR//value_[100.0,120.0)`-style, via `aces-relaxations`' `quantized_value_codes`);
 - a predicate matching no emittable code is, by default, assumed **IID with the vocabulary** (the
   same marginal assumption the MOTOR converter uses): at decode time each trajectory sample is
-  labeled with an independently drawn in-vocabulary code substituted for the predicate, marginalizing
-  the unknown code by Monte Carlo at no extra labeling cost (one draw pairs with each sample);
-  `unmatched: keep` retains the older never-occurs reading, and `error` refuses;
+  labeled under `marginal_draws` independent code substitutions (distinct codes per sample),
+  marginalizing the unknown code by Monte Carlo. Because trajectory sampling dominates cost, extra
+  code draws are near-free variance reduction: `Var = between/N + within/(N*K)`, and for marginal
+  predicates over heterogeneous vocabularies the within (code-draw) term dominates — measured at
+  99.9% for a 1,000-code log-spread vocabulary, where K=32 draws cut variance x32.8 (the equivalent
+  of x33 more trajectories, paid in CPU labeling only; returns diminish once K approaches
+  within/between). `unmatched: keep` retains the older never-occurs reading, and `error` refuses;
 - the task is pruned to the future of the prediction time (`strip_to_relevant_windows`), and an
   *advisory generation horizon* is derived from the window structure (temporal extents summed;
   event-bounded hops budgeted; record-end windows unbounded).

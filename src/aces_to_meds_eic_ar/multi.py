@@ -199,6 +199,7 @@ def decode_task(
     model = ModelSpec(bundle_dir, metadata={"vocabulary": vocabulary})
     opts = options or EncodeOptions(
         n_samples=query.n_samples,
+        marginal_draws=getattr(query, "marginal_draws", 8),
         unmatched=query.unmatched,
         quantized_values=query.quantized_values,
         remove_post_label_windows=query.remove_post_label_windows,
@@ -210,6 +211,10 @@ def decode_task(
         raise FileNotFoundError(f"No trajectory parquets under {bundle_dir / TRAJECTORIES_DIRNAME}.")
     task_index = pl.read_parquet(task_dir / INDEX_FILENAME)
     scores = label_trajectory_samples(
-        fps, relaxed, index_filter=task_index, vocabulary=sorted(vocabulary) if vocabulary else None
+        fps,
+        relaxed,
+        index_filter=task_index,
+        vocabulary=sorted(vocabulary) if vocabulary else None,
+        marginal_draws=opts.marginal_draws,
     )
     return attach_predictions(task_index, scores, threshold)

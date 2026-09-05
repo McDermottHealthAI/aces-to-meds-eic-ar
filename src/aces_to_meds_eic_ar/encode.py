@@ -57,6 +57,8 @@ class EncodeOptions:
 
     Attributes:
         n_samples: Trajectories to sample per index row (advisory to the runner).
+        marginal_draws: Code substitutions per trajectory sample for marginal (OOV) predicates —
+            labeling-time only, so far cheaper than extra trajectories for the same variance.
         event_bound_budget_days: Days budgeted per event-bounded hop when deriving the advisory
             generation horizon.
         unmatched: Out-of-vocabulary predicate policy: ``"marginal"`` (default; the predicate is
@@ -69,6 +71,7 @@ class EncodeOptions:
     """
 
     n_samples: int = 16
+    marginal_draws: int = 8
     event_bound_budget_days: float = 30.0
     unmatched: str = "marginal"
     quantized_values: bool = True
@@ -176,6 +179,7 @@ def to_model_query(
     query = ARQuery(
         n_samples=options.n_samples,
         horizon_days=horizon,
+        marginal_draws=options.marginal_draws,
         unmatched=options.unmatched,
         quantized_values=options.quantized_values,
         remove_post_label_windows=options.remove_post_label_windows,

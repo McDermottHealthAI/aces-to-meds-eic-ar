@@ -13,6 +13,9 @@ output_dir: ??? # Directory to write the encoded query into.
 # these tune the tokenization-forced reductions and the generation request.
 options:
   n_samples: 16 # Trajectories to sample per index row (advisory to the runner).
+  marginal_draws: 8 # Code substitutions per trajectory sample for marginal (OOV) predicates:
+  # labeling-time only, ~x K variance reduction on the code-draw component (raise freely when
+  # labeling time permits; trajectory sampling is the expensive step).
   event_bound_budget_days: 30.0 # Days budgeted per event-bounded hop in the advisory horizon.
   unmatched: marginal # OOV predicates: marginal (IID with vocab, MC-substituted) | keep | error.
   quantized_values: true # Map value-constrained predicates onto quantized value-bin codes.
