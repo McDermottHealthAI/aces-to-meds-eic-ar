@@ -1,17 +1,22 @@
 # Encode an ACES task over an index into the model's query format.
 task:
-  criteria_fp: ??? # Path to the ACES task criteria YAML.
+  criteria_fp: null # Path to the ACES task criteria YAML (single-task mode).
   predicates_fp: null # Optional path to a separate ACES predicates YAML.
 model_dir: ??? # Directory holding the trained model's artifacts.
-index_fp: ??? # Parquet file of (subject_id, prediction_time[, boolean_value]) rows.
+index_fp: null # Parquet file of (subject_id, prediction_time[, boolean_value]) rows (single-task mode).
+# Multi-task mode: a YAML mapping task name -> {criteria_fp, predicates_fp?, index_fp}. One shared
+# generation pass covers the union of every task's rows.
+tasks_fp: null
 output_dir: ??? # Directory to write the encoded query into.
 
-# Relaxations applied before translation, by name. `true` applies defaults; a mapping passes parameters.
-relaxations:
-  remove_all_criteria: false
-  simplify_constraints: false
-  collapse_temporal_gap_windows: false
-  remove_post_label_windows: false
+# Encode options. Conditions are always KEPT (trajectories failing them are rejected at decode);
+# these tune the tokenization-forced reductions and the generation request.
+options:
+  n_samples: 16 # Trajectories to sample per index row (advisory to the runner).
+  event_bound_budget_days: 30.0 # Days budgeted per event-bounded hop in the advisory horizon.
+  unmatched: keep # Out-of-vocabulary predicates: keep (never occur on trajectories) | error.
+  quantized_values: true # Map value-constrained predicates onto quantized value-bin codes.
+  remove_post_label_windows: false # Drop post-label windows (shorter generation, no censor guard).
 
 hydra:
   run:

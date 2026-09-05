@@ -1,14 +1,32 @@
-"""Decode model inference outputs into MEDS-style predictions over the index.
+"""Decode sampled trajectories into MEDS-style predictions over the index.
 
-The generic pipeline is: parse the model-specific inference output into per-index-row scores, then attach them
-to the validated index and threshold them into predicted labels. Only the parsing is model-specific.
+The inference runner fills the bundle's ``trajectories/`` directory with one parquet per sampled
+trajectory index (``0.parquet``, ``1.parquet``, ...; split subdirectories are allowed), each holding
+every index row's sampled future as MEDS-like events:
+
+    subject_id | prediction_time | time | code | numeric_value
+
+Each trajectory is labeled with the bundle's relaxed configuration via
+``MEDS_trajectory_evaluation.label_trajectories`` — conditions included: a trajectory violating an
+inclusion/exclusion criterion is *invalid* and rejected; one that cannot resolve the label window
+within its generated span is *undeterminable*. The decoded probability per row is
+
+    P = positives / (valid and determinable trajectories),
+
+with the acceptance and determinability rates reported alongside. A row whose every trajectory is
+rejected abstains (null probability and predicted value) — it is flagged, not fabricated.
 """
 
+import copy
+import json
 from pathlib import Path
 
 import polars as pl
+from MEDS_trajectory_evaluation.ACES_config_evaluation.label import label_trajectories
 
-from .model import MODEL_NAME
+from .encode import EncodeOptions, to_model_query
+from .model import ModelSpec
+from .query import ARQuery, load_bundled_task
 from .schema import (
     INDEX_COLUMNS,
     PREDICTED_BOOLEAN_PROBABILITY,
@@ -16,152 +34,173 @@ from .schema import (
     validate_index,
 )
 
+TRAJECTORIES_DIRNAME = "trajectories"
 
-def parse_inference_output(inference_output: str | Path | pl.DataFrame) -> pl.DataFrame:
-    """Parses the model's raw inference output into scores per index row.
+N_TRAJECTORIES = "n_trajectories"
+N_VALID = "n_valid"
+N_DETERMINABLE = "n_determinable"
+N_POSITIVE = "n_positive"
+
+
+def trajectory_files(trajectories_dir: str | Path) -> list[Path]:
+    """The trajectory parquets of a directory (recursively; sorted), one file per sample index."""
+    return sorted(Path(trajectories_dir).rglob("*.parquet"))
+
+
+def label_trajectory_samples(
+    trajectory_fps: list[Path], relaxed_cfg, index_filter: pl.DataFrame | None = None
+) -> pl.DataFrame:
+    """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
 
     Args:
-        inference_output: The raw inference output, as a path or an already-loaded dataframe.
+        trajectory_fps: One parquet per sampled trajectory.
+        relaxed_cfg: The relaxed (future-only, re-rooted) task configuration.
+        index_filter: When given, each trajectory frame is restricted to these
+            ``(subject_id, prediction_time)`` rows before labeling (a multi-task bundle's shared
+            trajectories cover the union index; a task only pays to label its own rows).
 
     Returns:
-        A dataframe with ``subject_id``, ``prediction_time``, and ``predicted_boolean_probability`` columns,
-        one row per index row.
-
-    Raises:
-        NotImplementedError: The parsing is not yet implemented.
-
-    Examples:
-        >>> parse_inference_output(Path("predictions.parquet"))
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: Parsing of MEDS-EIC-AR inference outputs is not yet implemented.
+        One row per ``(subject_id, prediction_time)`` with counts (``n_trajectories``, ``n_valid``,
+        ``n_determinable``, ``n_positive``) and ``predicted_boolean_probability`` (null when no
+        trajectory was valid and determinable).
     """
-    raise NotImplementedError(f"Parsing of {MODEL_NAME} inference outputs is not yet implemented.")
+    per_sample = []
+    for i, fp in enumerate(trajectory_fps):
+        traj = pl.read_parquet(fp)
+        if index_filter is not None:
+            traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
+        # ACES accumulates into each window bound's offset on every query, so a config reused across
+        # calls silently shifts its windows; label each sample with a fresh deep copy.
+        labels = label_trajectories(traj, copy.deepcopy(relaxed_cfg))
+        per_sample.append(labels.with_columns(pl.lit(i).alias("sample_id")))
+    all_labels = pl.concat(per_sample)
+
+    determinable = pl.col("valid") & pl.col("determinable").fill_null(False)
+    return (
+        all_labels.group_by(INDEX_COLUMNS, maintain_order=True)
+        .agg(
+            pl.len().alias(N_TRAJECTORIES),
+            pl.col("valid").sum().alias(N_VALID),
+            determinable.sum().alias(N_DETERMINABLE),
+            (determinable & pl.col("label").fill_null(False)).sum().alias(N_POSITIVE),
+        )
+        .with_columns(
+            pl.when(pl.col(N_DETERMINABLE) > 0)
+            .then(pl.col(N_POSITIVE) / pl.col(N_DETERMINABLE))
+            .alias(PREDICTED_BOOLEAN_PROBABILITY)
+        )
+    )
+
+
+def parse_inference_output(
+    inference_output: str | Path, options: EncodeOptions | None = None
+) -> pl.DataFrame:
+    """Scores a completed generation bundle: trajectories labeled with the re-derived relaxed config.
+
+    Args:
+        inference_output: The bundle directory after generation — it must contain the encode-time
+            ``task_criteria.yaml`` + ``query.json`` and a ``trajectories/`` directory.
+        options: Encode options used to re-derive the relaxed configuration; defaults to the options
+            recorded in ``query.json``.
+
+    Returns:
+        A dataframe with the index columns, per-row trajectory counts, and
+        ``predicted_boolean_probability`` (null where every trajectory was rejected).
+    """
+    bundle = Path(inference_output)
+    query = ARQuery.read(bundle)
+    task_cfg = load_bundled_task(bundle)
+    metadata = json.loads((bundle / "metadata.json").read_text())
+    model = ModelSpec(Path(metadata.get("model_dir", ".")), metadata={"vocabulary": None})
+    # the bundled config was NOT vocabulary-restricted; re-apply the recorded reduction
+    if options is None:
+        options = EncodeOptions(
+            n_samples=query.n_samples,
+            unmatched=query.unmatched,
+            quantized_values=query.quantized_values,
+            remove_post_label_windows=query.remove_post_label_windows,
+        )
+    vocab_fp = bundle / "vocabulary.json"
+    if vocab_fp.is_file():
+        model = ModelSpec(model.model_dir, metadata={"vocabulary": json.loads(vocab_fp.read_text())})
+    _, relaxed = to_model_query(task_cfg, model, options)
+
+    fps = trajectory_files(bundle / TRAJECTORIES_DIRNAME)
+    if not fps:
+        raise FileNotFoundError(f"No trajectory parquets under {bundle / TRAJECTORIES_DIRNAME}.")
+    return label_trajectory_samples(fps, relaxed)
 
 
 def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: float = 0.5) -> pl.DataFrame:
-    """Joins per-row scores onto the index and thresholds them into predicted labels.
+    """Joins per-row scores onto the index, thresholding into predicted labels.
 
-    Args:
-        index_df: The validated index dataframe.
-        scores: A dataframe with the index columns and ``predicted_boolean_probability``.
-        threshold: Scores at or above this value are predicted ``True``.
-
-    Returns:
-        The index with ``predicted_boolean_probability`` and ``predicted_boolean_value`` columns appended.
-
-    Raises:
-        ValueError: If ``scores`` is missing columns, has rows not in the index, or does not cover every index
-            row exactly once.
+    Rows the model abstains on (every trajectory rejected) keep null probability and null predicted
+    value; rows with no score at all (no trajectories were generated for them) raise.
 
     Examples:
         >>> index = pl.DataFrame({
         ...     "subject_id": [1, 2],
         ...     "prediction_time": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
-        ...     "boolean_value": [True, False],
         ... })
         >>> scores = pl.DataFrame({
-        ...     "subject_id": [2, 1],
-        ...     "prediction_time": [datetime(2020, 1, 2), datetime(2020, 1, 1)],
-        ...     "predicted_boolean_probability": [0.2, 0.9],
+        ...     "subject_id": [1, 2],
+        ...     "prediction_time": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
+        ...     "n_trajectories": [4, 4], "n_valid": [4, 0], "n_determinable": [3, 0],
+        ...     "n_positive": [2, 0],
+        ...     "predicted_boolean_probability": [2 / 3, None],
         ... })
-        >>> predictions = attach_predictions(index, scores)
-        >>> predictions.columns
-        ['subject_id', 'prediction_time', 'boolean_value', 'predicted_boolean_probability',
-         'predicted_boolean_value']
-        >>> predictions.select("subject_id", "boolean_value", "predicted_boolean_probability")
-        shape: (2, 3)
-        ┌────────────┬───────────────┬───────────────────────────────┐
-        │ subject_id ┆ boolean_value ┆ predicted_boolean_probability │
-        │ ---        ┆ ---           ┆ ---                           │
-        │ i64        ┆ bool          ┆ f64                           │
-        ╞════════════╪═══════════════╪═══════════════════════════════╡
-        │ 1          ┆ true          ┆ 0.9                           │
-        │ 2          ┆ false         ┆ 0.2                           │
-        └────────────┴───────────────┴───────────────────────────────┘
-        >>> predictions["predicted_boolean_value"].to_list()
-        [True, False]
-        >>> attach_predictions(index, scores, threshold=0.95)["predicted_boolean_value"].to_list()
-        [False, False]
-        >>> attach_predictions(index, scores.drop("predicted_boolean_probability"))
+        >>> attach_predictions(index, scores).select(
+        ...     "subject_id", "predicted_boolean_probability", "predicted_boolean_value", "n_determinable"
+        ... )
+        shape: (2, 4)
+        ┌────────────┬───────────────────────────────┬─────────────────────────┬────────────────┐
+        │ subject_id ┆ predicted_boolean_probability ┆ predicted_boolean_value ┆ n_determinable │
+        │ ---        ┆ ---                           ┆ ---                     ┆ ---            │
+        │ i64        ┆ f64                           ┆ bool                    ┆ i64            │
+        ╞════════════╪═══════════════════════════════╪═════════════════════════╪════════════════╡
+        │ 1          ┆ 0.666667                      ┆ true                    ┆ 3              │
+        │ 2          ┆ null                          ┆ null                    ┆ 0              │
+        └────────────┴───────────────────────────────┴─────────────────────────┴────────────────┘
+        >>> attach_predictions(index.head(1), scores.head(0))
         Traceback (most recent call last):
             ...
-        ValueError: Scores are missing required columns: ['predicted_boolean_probability'].
-        >>> attach_predictions(index, scores.head(1))
-        Traceback (most recent call last):
-            ...
-        ValueError: 1 index row(s) have no score.
-        >>> attach_predictions(index, pl.concat([scores, scores.head(1)]))
-        Traceback (most recent call last):
-            ...
-        ValueError: Scores have 1 duplicate (subject_id, prediction_time) row(s).
-        >>> extra = pl.DataFrame({
-        ...     "subject_id": [3],
-        ...     "prediction_time": [datetime(2020, 1, 3)],
-        ...     "predicted_boolean_probability": [0.5],
-        ... })
-        >>> attach_predictions(index, pl.concat([scores, extra]))
-        Traceback (most recent call last):
-            ...
-        ValueError: 1 score row(s) are not in the index.
+        ValueError: 1 index row(s) have no trajectories at all.
     """
-    required = [*INDEX_COLUMNS, PREDICTED_BOOLEAN_PROBABILITY]
-    missing = [c for c in required if c not in scores.columns]
-    if missing:
-        raise ValueError(f"Scores are missing required columns: {missing}.")
-
     n_duplicates = len(scores) - scores.select(INDEX_COLUMNS).n_unique()
     if n_duplicates:
         raise ValueError(f"Scores have {n_duplicates} duplicate ({', '.join(INDEX_COLUMNS)}) row(s).")
-
-    scores = scores.select(required)
-
     n_extra = len(scores.join(index_df, on=INDEX_COLUMNS, how="anti"))
     if n_extra:
         raise ValueError(f"{n_extra} score row(s) are not in the index.")
-
     joined = index_df.join(scores, on=INDEX_COLUMNS, how="left", maintain_order="left")
-
-    n_unscored = joined[PREDICTED_BOOLEAN_PROBABILITY].null_count()
-    if n_unscored:
-        raise ValueError(f"{n_unscored} index row(s) have no score.")
-
+    n_missing = joined[N_TRAJECTORIES].null_count()
+    if n_missing:
+        raise ValueError(f"{n_missing} index row(s) have no trajectories at all.")
     return joined.with_columns(
-        (pl.col(PREDICTED_BOOLEAN_PROBABILITY) >= threshold).alias(PREDICTED_BOOLEAN_VALUE)
+        pl.when(pl.col(PREDICTED_BOOLEAN_PROBABILITY).is_not_null())
+        .then(pl.col(PREDICTED_BOOLEAN_PROBABILITY) >= threshold)
+        .alias(PREDICTED_BOOLEAN_VALUE)
     )
 
 
 def decode(
-    inference_output: str | Path | pl.DataFrame, index_df: pl.DataFrame, threshold: float = 0.5
+    inference_output: str | Path,
+    index_df: pl.DataFrame,
+    threshold: float = 0.5,
+    options: EncodeOptions | None = None,
 ) -> pl.DataFrame:
-    """Decodes model inference output into MEDS-style predictions over the index.
+    """Decodes a completed generation bundle into MEDS-style predictions over the index.
 
     Args:
-        inference_output: The raw inference output, as a path or an already-loaded dataframe.
-        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows inference was run over.
-        threshold: Scores at or above this value are predicted ``True``.
+        inference_output: The bundle directory after generation.
+        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows generation ran over.
+        threshold: Probabilities at or above this value are predicted ``True``.
+        options: Overrides for the re-derived relaxed configuration.
 
     Returns:
-        The index with ``predicted_boolean_probability`` and ``predicted_boolean_value`` columns appended.
-
-    Raises:
-        ValueError: If the index is malformed or the scores do not cover it.
-        NotImplementedError: The model-specific parsing is not yet implemented.
-
-    Examples:
-        >>> index = pl.DataFrame({"subject_id": [1], "prediction_time": [datetime(2020, 1, 1)]})
-        >>> decode(Path("predictions.parquet"), index)
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: Parsing of MEDS-EIC-AR inference outputs is not yet implemented.
-
-    Validation runs before parsing:
-
-        >>> decode(Path("predictions.parquet"), pl.DataFrame({"subject_id": [1]}))
-        Traceback (most recent call last):
-            ...
-        ValueError: Index is missing required columns: ['prediction_time'].
+        The index with per-row trajectory counts, ``predicted_boolean_probability``, and
+        ``predicted_boolean_value`` (nulls where the model abstained).
     """
     index_df = validate_index(index_df)
-    scores = parse_inference_output(inference_output)
+    scores = parse_inference_output(inference_output, options)
     return attach_predictions(index_df, scores, threshold)

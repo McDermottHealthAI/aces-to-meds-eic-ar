@@ -12,8 +12,10 @@ the model's reduced query language.
 """
 
 from .decode import attach_predictions, decode, parse_inference_output
-from .encode import EncodedQuery, encode, to_model_query, write_payload
+from .encode import EncodedQuery, EncodeOptions, encode, to_model_query, write_payload
 from .model import MODEL_NAME, ModelSpec
+from .multi import MultiTaskBundle, decode_task, encode_tasks, read_inference_stats, task_costs
+from .query import ARQuery, generation_horizon_days, load_bundled_task
 from .schema import (
     BOOLEAN_VALUE,
     INDEX_COLUMNS,
@@ -33,13 +35,22 @@ __all__ = [
     "PREDICTED_BOOLEAN_VALUE",
     "PREDICTION_TIME",
     "SUBJECT_ID",
+    "ARQuery",
+    "EncodeOptions",
     "EncodedQuery",
     "ModelSpec",
+    "MultiTaskBundle",
     "attach_predictions",
     "decode",
+    "decode_task",
     "encode",
+    "encode_tasks",
+    "generation_horizon_days",
     "has_labels",
+    "load_bundled_task",
     "parse_inference_output",
+    "read_inference_stats",
+    "task_costs",
     "to_model_query",
     "validate_index",
     "write_payload",
