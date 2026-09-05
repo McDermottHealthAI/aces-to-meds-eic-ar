@@ -1,9 +1,9 @@
 """Trajectory-decode correctness on synthetic worlds with known generative processes.
 
-Trajectories are sampled from homogeneous Poisson processes, so every decoded quantity has an
-analytic value: the label probability, the condition-rejection (acceptance) rate, and — thanks to
-memorylessness — conditional label probabilities equal unconditional ones, letting rejection be
-tested without confounding the label estimate.
+Trajectories are sampled from homogeneous Poisson processes, so every decoded quantity has an analytic value:
+the label probability, the condition-rejection (acceptance) rate, and — thanks to memorylessness — conditional
+label probabilities equal unconditional ones, letting rejection be tested without confounding the label
+estimate.
 """
 
 from datetime import datetime, timedelta
@@ -204,3 +204,35 @@ def test_short_horizon_biases_temporal_labels_not_determinability(trajectories, 
     scores = label_trajectory_samples(fps, relaxed(make_cfg(None)))
     row = scores.row(0, named=True)
     assert row["n_determinable"] == 1 and row["n_positive"] == 0
+
+
+def test_marginal_oov_label_is_uniform_code_mixture(trajectories):
+    """An OOV label predicate marginalizes as IID-with-vocabulary: p = mean over codes of P(code in window).
+
+    With vocabulary {A, B}, the marginalized 14d-window probability is
+    (1 - exp(-14 a) + 1 - exp(-14 b)) / 2; each trajectory sample is labeled under one fresh draw.
+    """
+    cfg = TaskExtractorConfig(
+        predicates={"A": PlainPredicateConfig("A"), "oov": PlainPredicateConfig("ZZZ_NOT_IN_VOCAB")},
+        trigger=EventConfig("A"),
+        windows={
+            "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
+            "target": WindowConfig("input.end", "start + 14d", False, True, label="oov"),
+        },
+    )
+    vocab = ["A", "B"]
+    model = ModelSpec(Path("."), metadata={"vocabulary": vocab})
+    _, relaxed_cfg = to_model_query(cfg, model, EncodeOptions(unmatched="marginal"))
+    from aces_to_meds_eic_ar.decode import label_trajectory_samples, marginal_predicate_names
+
+    assert marginal_predicate_names(relaxed_cfg) == ["oov"]
+    scores = label_trajectory_samples(trajectories, relaxed_cfg, vocabulary=vocab, seed=7)
+    a = agg(scores)
+    p = a["pos"] / a["det"]
+    expected = np.mean([1 - np.exp(-14 * RATE_A), 1 - np.exp(-14 * RATE_B)])
+    sigma = np.sqrt(expected * (1 - expected) / a["det"])
+    assert abs(p - expected) < 5 * sigma + 2e-3
+
+    # without a vocabulary the marginal sentinel must refuse, not silently never-match
+    with pytest.raises(ValueError, match="marginal sentinel"):
+        label_trajectory_samples(trajectories, relaxed_cfg)

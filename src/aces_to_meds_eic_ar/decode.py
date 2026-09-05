@@ -21,7 +21,9 @@ import copy
 import json
 from pathlib import Path
 
+import numpy as np
 import polars as pl
+from aces_relaxations import MARGINAL_CODE
 from MEDS_trajectory_evaluation.ACES_config_evaluation.label import label_trajectories
 
 from .encode import EncodeOptions, to_model_query
@@ -47,10 +49,26 @@ def trajectory_files(trajectories_dir: str | Path) -> list[Path]:
     return sorted(Path(trajectories_dir).rglob("*.parquet"))
 
 
+def marginal_predicate_names(relaxed_cfg) -> list[str]:
+    """The plain predicates carrying the out-of-vocabulary marginal sentinel."""
+    return sorted(name for name, pred in relaxed_cfg.plain_predicates.items() if pred.code == MARGINAL_CODE)
+
+
 def label_trajectory_samples(
-    trajectory_fps: list[Path], relaxed_cfg, index_filter: pl.DataFrame | None = None
+    trajectory_fps: list[Path],
+    relaxed_cfg,
+    index_filter: pl.DataFrame | None = None,
+    vocabulary: list[str] | None = None,
+    seed: int = 0,
 ) -> pl.DataFrame:
     """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
+
+    Out-of-vocabulary predicates carrying the marginal sentinel are assumed IID with the vocabulary:
+    for each trajectory sample, every marginal predicate is substituted with an independently drawn
+    in-vocabulary code (held fixed within the sample), and the sample is labeled under that
+    substitution. Because the decoded probability is a double expectation — over trajectories and
+    over the unknown code — pairing one fresh code draw with each trajectory sample marginalizes both
+    at once, unbiasedly, at no extra labeling cost.
 
     Args:
         trajectory_fps: One parquet per sampled trajectory.
@@ -58,12 +76,22 @@ def label_trajectory_samples(
         index_filter: When given, each trajectory frame is restricted to these
             ``(subject_id, prediction_time)`` rows before labeling (a multi-task bundle's shared
             trajectories cover the union index; a task only pays to label its own rows).
+        vocabulary: The codes marginal predicates are drawn from; required when the configuration
+            carries any marginal predicate.
+        seed: The RNG seed for the marginal code draws.
 
     Returns:
         One row per ``(subject_id, prediction_time)`` with counts (``n_trajectories``, ``n_valid``,
         ``n_determinable``, ``n_positive``) and ``predicted_boolean_probability`` (null when no
         trajectory was valid and determinable).
     """
+    marginals = marginal_predicate_names(relaxed_cfg)
+    if marginals and not vocabulary:
+        raise ValueError(
+            f"Predicates {marginals} carry the marginal sentinel but no vocabulary was provided to "
+            "draw their substitute codes from."
+        )
+    rng = np.random.default_rng(seed)
     per_sample = []
     for i, fp in enumerate(trajectory_fps):
         traj = pl.read_parquet(fp)
@@ -71,7 +99,10 @@ def label_trajectory_samples(
             traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
         # ACES accumulates into each window bound's offset on every query, so a config reused across
         # calls silently shifts its windows; label each sample with a fresh deep copy.
-        labels = label_trajectories(traj, copy.deepcopy(relaxed_cfg))
+        cfg_i = copy.deepcopy(relaxed_cfg)
+        for name in marginals:
+            cfg_i.plain_predicates[name].code = str(vocabulary[rng.integers(len(vocabulary))])
+        labels = label_trajectories(traj, cfg_i)
         per_sample.append(labels.with_columns(pl.lit(i).alias("sample_id")))
     all_labels = pl.concat(per_sample)
 
@@ -128,7 +159,8 @@ def parse_inference_output(
     fps = trajectory_files(bundle / TRAJECTORIES_DIRNAME)
     if not fps:
         raise FileNotFoundError(f"No trajectory parquets under {bundle / TRAJECTORIES_DIRNAME}.")
-    return label_trajectory_samples(fps, relaxed)
+    vocabulary = model.vocabulary
+    return label_trajectory_samples(fps, relaxed, vocabulary=sorted(vocabulary) if vocabulary else None)
 
 
 def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: float = 0.5) -> pl.DataFrame:

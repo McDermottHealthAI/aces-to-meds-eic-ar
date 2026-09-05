@@ -1,16 +1,15 @@
 """Multi-task bundles: one trajectory-generation pass shared by many ACES tasks.
 
-Trajectory generation is by far the expensive step, and it depends only on ``(subject_id,
-prediction_time)`` and the generation parameters — not on the task. A multi-task bundle therefore
-carries the **union** of every task's unique index rows plus a shared generation request (the max
-advisory horizon and n_samples across tasks); each task keeps its own sub-bundle (task copy,
-query, labeled index) and is decoded by labeling the SAME shared trajectories with its own relaxed
-configuration.
+Trajectory generation is by far the expensive step, and it depends only on ``(subject_id, prediction_time)``
+and the generation parameters — not on the task. A multi-task bundle therefore carries the **union** of every
+task's unique index rows plus a shared generation request (the max advisory horizon and n_samples across
+tasks); each task keeps its own sub-bundle (task copy, query, labeled index) and is decoded by labeling the
+SAME shared trajectories with its own relaxed configuration.
 
-The runner records the generation cost (``inference_stats.json``: GPU-seconds — wall time of the
-generation process times the GPUs it occupied). Cost is attributed fairly: a task's *standalone*
-cost is ``gpu_seconds_per_row x its own row count`` (what running it alone would have cost), while
-the shared run's actual total is reported once for the bundle.
+The runner records the generation cost (``inference_stats.json``: GPU-seconds — wall time of the generation
+process times the GPUs it occupied). Cost is attributed fairly: a task's *standalone* cost is
+``gpu_seconds_per_row x its own row count`` (what running it alone would have cost), while the shared run's
+actual total is reported once for the bundle.
 """
 
 import json
@@ -210,5 +209,7 @@ def decode_task(
     if not fps:
         raise FileNotFoundError(f"No trajectory parquets under {bundle_dir / TRAJECTORIES_DIRNAME}.")
     task_index = pl.read_parquet(task_dir / INDEX_FILENAME)
-    scores = label_trajectory_samples(fps, relaxed, index_filter=task_index)
+    scores = label_trajectory_samples(
+        fps, relaxed, index_filter=task_index, vocabulary=sorted(vocabulary) if vocabulary else None
+    )
     return attach_predictions(task_index, scores, threshold)
