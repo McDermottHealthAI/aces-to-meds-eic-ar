@@ -59,8 +59,10 @@ class EncodeOptions:
         n_samples: Trajectories to sample per index row (advisory to the runner).
         event_bound_budget_days: Days budgeted per event-bounded hop when deriving the advisory
             generation horizon.
-        unmatched: Out-of-vocabulary predicate policy: ``"keep"`` (default; the predicate can never
-            match generated events), ``"error"``.
+        unmatched: Out-of-vocabulary predicate policy: ``"marginal"`` (default; the predicate is
+            assumed IID with the vocabulary — at decode time each trajectory sample is labeled with an
+            independently drawn in-vocabulary code substituted for it, marginalizing by Monte Carlo),
+            ``"keep"`` (the predicate can never match generated events), or ``"error"``.
         quantized_values: Whether to map value-constrained predicates onto quantized value-bin codes.
         remove_post_label_windows: Whether to drop windows after the label (shortens the needed
             generation at the cost of censoring-protection semantics).
@@ -68,7 +70,7 @@ class EncodeOptions:
 
     n_samples: int = 16
     event_bound_budget_days: float = 30.0
-    unmatched: str = "keep"
+    unmatched: str = "marginal"
     quantized_values: bool = True
     remove_post_label_windows: bool = False
 
@@ -106,8 +108,9 @@ def to_model_query(
         >>> restricted = ModelSpec(Path("."), metadata={"vocabulary": ["ICU_ADMISSION", "ICU_DISCHARGE"]})
         >>> query, relaxed = to_model_query(sample_ACES_cfg, restricted)
         >>> [n for n in query.notes if "death" in n]
-        ["vocabulary: predicate 'death' matches no emittable code; on generated trajectories it can
-          never occur (labels behave as if the event never happens)"]
+        ["vocabulary: predicate 'death' matches no emittable code; assumed IID with the vocabulary —
+          each trajectory sample is labeled with an independently drawn in-vocabulary code substituted
+          for it (marginalized by Monte Carlo)"]
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
@@ -126,7 +129,13 @@ def to_model_query(
             quantized_values=options.quantized_values,
         )
         for name, codes in sorted(matches.items()):
-            if not codes and options.unmatched == "keep":
+            if not codes and options.unmatched == "marginal":
+                notes.append(
+                    f"vocabulary: predicate '{name}' matches no emittable code; assumed IID with the "
+                    "vocabulary — each trajectory sample is labeled with an independently drawn "
+                    "in-vocabulary code substituted for it (marginalized by Monte Carlo)"
+                )
+            elif not codes and options.unmatched == "keep":
                 notes.append(
                     f"vocabulary: predicate '{name}' matches no emittable code; on generated "
                     "trajectories it can never occur (labels behave as if the event never happens)"

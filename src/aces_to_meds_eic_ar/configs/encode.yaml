@@ -14,7 +14,7 @@ output_dir: ??? # Directory to write the encoded query into.
 options:
   n_samples: 16 # Trajectories to sample per index row (advisory to the runner).
   event_bound_budget_days: 30.0 # Days budgeted per event-bounded hop in the advisory horizon.
-  unmatched: keep # Out-of-vocabulary predicates: keep (never occur on trajectories) | error.
+  unmatched: marginal # OOV predicates: marginal (IID with vocab, MC-substituted) | keep | error.
   quantized_values: true # Map value-constrained predicates onto quantized value-bin codes.
   remove_post_label_windows: false # Drop post-label windows (shorter generation, no censor guard).
 

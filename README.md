@@ -66,8 +66,11 @@ sampled trajectory. The only reductions are the ones tokenization forces:
 - predicates are rewritten into the codes the model can emit (`restrict_to_vocabulary`), with
   value-constrained predicates mapped onto quantized value-bin codes
   (`HR//value_[100.0,120.0)`-style, via `aces-relaxations`' `quantized_value_codes`);
-- a predicate matching no emittable code is kept: on generated futures it simply never occurs (a
-  stated semantics, recorded in the bundle's `relaxation_report.md`);
+- a predicate matching no emittable code is, by default, assumed **IID with the vocabulary** (the
+  same marginal assumption the MOTOR converter uses): at decode time each trajectory sample is
+  labeled with an independently drawn in-vocabulary code substituted for the predicate, marginalizing
+  the unknown code by Monte Carlo at no extra labeling cost (one draw pairs with each sample);
+  `unmatched: keep` retains the older never-occurs reading, and `error` refuses;
 - the task is pruned to the future of the prediction time (`strip_to_relevant_windows`), and an
   *advisory generation horizon* is derived from the window structure (temporal extents summed;
   event-bounded hops budgeted; record-end windows unbounded).

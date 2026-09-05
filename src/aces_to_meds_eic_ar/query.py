@@ -1,13 +1,13 @@
 """The MEDS-EIC-AR query payload: what `encode` writes and `decode` re-derives.
 
-For an autoregressive generative model the *relaxed ACES configuration itself is the query*: sampled
-future trajectories are labeled against it, conditions included (trajectories failing a criterion are
-rejected rather than the criterion being dropped). The only reductions the encode step applies are the
-ones tokenization forces — rewriting predicates into the model's emittable vocabulary, including
-quantized value-bin codes for value-constrained predicates — plus pruning to the future of the
-prediction time. The payload therefore records the *options* of that deterministic reduction and its
-provenance notes; the decode step re-derives the relaxed configuration from the bundled copy of the
-original task rather than round-tripping a serialized config.
+For an autoregressive generative model the *relaxed ACES configuration itself is the query*: sampled future
+trajectories are labeled against it, conditions included (trajectories failing a criterion are rejected rather
+than the criterion being dropped). The only reductions the encode step applies are the ones tokenization
+forces — rewriting predicates into the model's emittable vocabulary, including quantized value-bin codes for
+value-constrained predicates — plus pruning to the future of the prediction time. The payload therefore
+records the *options* of that deterministic reduction and its provenance notes; the decode step re-derives the
+relaxed configuration from the bundled copy of the original task rather than round-tripping a serialized
+config.
 """
 
 import json
