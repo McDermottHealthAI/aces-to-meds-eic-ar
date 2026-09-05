@@ -1,11 +1,26 @@
-"""Encode a future-only ACES task over an index into the model's query format.
+"""Encode a future-only ACES task over an index into a MEDS-EIC-AR generation bundle.
 
-The generic pipeline is: validate the index, relax the ACES configuration with
-[`aces_relaxations.relax`](https://github.com/McDermottHealthAI/aces-relaxations), and translate the relaxed
-configuration into the model-specific query payload. Only the last step is model-specific.
+Autoregressive generative models answer ACES tasks by *sampling futures and labeling them*, so almost
+none of the original task has to be given up: conditions are kept (trajectories failing them are
+rejected at decode time) and window structure is kept (the labeler evaluates it literally on each
+sampled trajectory). The only reductions are the ones tokenization forces:
+
+1. ``restrict_to_vocabulary`` (when the model declares a vocabulary): predicates are rewritten into
+   the codes the model can emit; value-constrained predicates map onto the quantized value-bin codes
+   of everything-is-code tokenizations (``HR//value_[100.0,120.0)``); a predicate matching nothing is
+   *kept* by default — the model can never emit it, so on generated futures it behaves as a
+   never-occurring predicate (a real, stated semantics rather than a dropped one).
+2. ``strip_to_relevant_windows``: the task is re-rooted at the prediction time and pruned to the
+   windows that can matter after it (pre-prediction-time cohort selection already happened when the
+   index was extracted).
+
+The bundle carries a verbatim copy of the original task configuration; the decode step re-derives the
+(deterministic) relaxed form rather than round-tripping a serialized config.
 """
 
+import copy
 import json
+import shutil
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
@@ -15,84 +30,185 @@ from typing import Any
 
 import polars as pl
 from aces.config import TaskExtractorConfig
-from aces_relaxations import RelaxedTaskConfig, print_ACES, relax
+from aces_relaxations import (
+    RelaxedTaskConfig,
+    print_ACES,
+    remove_post_label_windows,
+    restrict_to_vocabulary,
+    strip_to_relevant_windows,
+    vocabulary_matches,
+)
 
 from .model import MODEL_NAME, ModelSpec
+from .query import CRITERIA_FILENAME, ARQuery
 from .schema import has_labels, validate_index
 
 INDEX_FILENAME = "index.parquet"
 TASK_TREE_FILENAME = "task_tree.txt"
 METADATA_FILENAME = "metadata.json"
+REPORT_FILENAME = "relaxation_report.md"
+INFERENCE_COMMAND_FILENAME = "inference_command.sh"
 
 
-def to_model_query(task_cfg: RelaxedTaskConfig, model: ModelSpec) -> Any:
-    """Translates a relaxed, future-only ACES configuration into a MEDS-EIC-AR query.
+@dataclass
+class EncodeOptions:
+    """Options for the encode step.
 
-    A MEDS-EIC-AR query is the relaxed ACES configuration itself, paired with a generation budget (a maximum
-    number of tokens or a time horizon, derived from the label window) and a sampling budget. Generated
-    trajectories are labeled against the relaxed configuration downstream, so the translation's job is to
-    derive the generation budget and stopping criteria from the label window and to ensure every predicate
-    can be evaluated on generated events: value-based predicates must map onto the model's quantized
-    value-with-code tokens and out-of-vocabulary codes onto approximate in-vocabulary forms.
+    Attributes:
+        n_samples: Trajectories to sample per index row (advisory to the runner).
+        event_bound_budget_days: Days budgeted per event-bounded hop when deriving the advisory
+            generation horizon.
+        unmatched: Out-of-vocabulary predicate policy: ``"keep"`` (default; the predicate can never
+            match generated events), ``"error"``.
+        quantized_values: Whether to map value-constrained predicates onto quantized value-bin codes.
+        remove_post_label_windows: Whether to drop windows after the label (shortens the needed
+            generation at the cost of censoring-protection semantics).
+    """
+
+    n_samples: int = 16
+    event_bound_budget_days: float = 30.0
+    unmatched: str = "keep"
+    quantized_values: bool = True
+    remove_post_label_windows: bool = False
+
+
+def to_model_query(
+    task_cfg: TaskExtractorConfig, model: ModelSpec, options: EncodeOptions | None = None
+) -> tuple[ARQuery, RelaxedTaskConfig]:
+    """Translates a future-only ACES configuration into a generation query + relaxed labeler config.
 
     Args:
-        task_cfg: The relaxed task configuration.
-        model: The model the query is being encoded for.
+        task_cfg: The (raw) ACES task configuration. It is not modified.
+        model: The model the query is being encoded for; its ``vocabulary`` (when declared) restricts
+            the predicates to emittable codes.
+        options: Encode options.
 
     Returns:
-        The model-specific query payload.
-
-    Raises:
-        NotImplementedError: The translation is not yet implemented.
+        The generation query payload and the relaxed configuration trajectories are labeled with.
 
     Examples:
-        >>> to_model_query(relax(sample_ACES_cfg), ModelSpec(Path(".")))
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: Translation of relaxed ACES configurations into MEDS-EIC-AR queries is not yet
-        implemented.
+        >>> query, relaxed = to_model_query(sample_ACES_cfg, sample_model)
+        >>> query.horizon_days
+        31.0
+        >>> print_ACES(relaxed)
+        input.end; **Prediction Time**
+        └── (+1 day, 0:00:00) gap.end (no icu_admission, discharge_or_death)
+            └── (next discharge_or_death) target.end; **Label: Presence of death**
+        >>> for note in query.notes:
+        ...     print(f"- {note}")
+        - conditions are KEPT: trajectories failing a criterion are rejected at decode time rather
+          than the criterion being dropped
+        - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
+
+    An out-of-vocabulary predicate is kept and noted:
+
+        >>> restricted = ModelSpec(Path("."), metadata={"vocabulary": ["ICU_ADMISSION", "ICU_DISCHARGE"]})
+        >>> query, relaxed = to_model_query(sample_ACES_cfg, restricted)
+        >>> [n for n in query.notes if "death" in n]
+        ["vocabulary: predicate 'death' matches no emittable code; on generated trajectories it can
+          never occur (labels behave as if the event never happens)"]
     """
-    raise NotImplementedError(
-        f"Translation of relaxed ACES configurations into {MODEL_NAME} queries is not yet implemented."
+    options = options or EncodeOptions()
+    task_cfg = copy.deepcopy(task_cfg)
+    notes: list[str] = [
+        "conditions are KEPT: trajectories failing a criterion are rejected at decode time rather "
+        "than the criterion being dropped"
+    ]
+
+    if model.vocabulary is not None:
+        matches = vocabulary_matches(task_cfg, model.vocabulary)
+        task_cfg = restrict_to_vocabulary(
+            task_cfg,
+            model.vocabulary,
+            unmatched=options.unmatched,
+            quantized_values=options.quantized_values,
+        )
+        for name, codes in sorted(matches.items()):
+            if not codes and options.unmatched == "keep":
+                notes.append(
+                    f"vocabulary: predicate '{name}' matches no emittable code; on generated "
+                    "trajectories it can never occur (labels behave as if the event never happens)"
+                )
+        if options.quantized_values:
+            for name, pred in task_cfg.plain_predicates.items():
+                if isinstance(pred.code, dict) and "any" in pred.code and "value_[" in str(pred.code):
+                    notes.append(
+                        f"value quantization: predicate '{name}' resolved onto quantized value-bin "
+                        "codes (bins partially overlapping the constraint are included — a weakening)"
+                    )
+
+    relaxed = strip_to_relevant_windows(task_cfg)
+    if options.remove_post_label_windows:
+        relaxed = remove_post_label_windows(relaxed)
+        notes.append("post-label windows removed (shortens generation; censoring protection is lost)")
+
+    from .query import generation_horizon_days
+
+    horizon = generation_horizon_days(relaxed, options.event_bound_budget_days)
+    if horizon is None:
+        notes.append(
+            "a window reaches the end of the record: the generation horizon is unbounded (the runner's "
+            "own budget applies); trajectories ending early yield undeterminable labels"
+        )
+    else:
+        has_event_bound = any(
+            getattr(n, "endpoint_expr", None) is not None
+            and not hasattr(getattr(n, "endpoint_expr", None), "window_size")
+            for n in relaxed.window_nodes.values()
+        )
+        if has_event_bound:
+            notes.append(
+                f"event-bounded hop(s) budgeted at {options.event_bound_budget_days} days each in the "
+                "advisory generation horizon"
+            )
+
+    query = ARQuery(
+        n_samples=options.n_samples,
+        horizon_days=horizon,
+        unmatched=options.unmatched,
+        quantized_values=options.quantized_values,
+        remove_post_label_windows=options.remove_post_label_windows,
+        notes=notes,
     )
+    return query, relaxed
 
 
-def write_payload(payload: Any, output_dir: Path) -> None:
-    """Writes the model-specific query payload into the output directory.
-
-    Args:
-        payload: The payload produced by ``to_model_query``.
-        output_dir: The directory to write into.
-
-    Raises:
-        NotImplementedError: The serialization is not yet implemented.
-
-    Examples:
-        >>> write_payload(None, Path("."))
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: Serialization of MEDS-EIC-AR query payloads is not yet implemented.
-    """
-    raise NotImplementedError(f"Serialization of {MODEL_NAME} query payloads is not yet implemented.")
+def write_payload(
+    payload: ARQuery,
+    output_dir: str | Path,
+    model: ModelSpec | None = None,
+    criteria_fp: str | Path | None = None,
+) -> None:
+    """Writes the query payload, the bundled task copy, and the rendered inference command."""
+    output_dir = Path(output_dir)
+    payload.write(output_dir)
+    if criteria_fp is not None:
+        shutil.copyfile(criteria_fp, output_dir / CRITERIA_FILENAME)
+    template = (model.metadata if model else {}).get("inference_command_template")
+    if template:
+        cmd = template.replace("{bundle_dir}", str(output_dir)).replace("{model_dir}", str(model.model_dir))
+        fp = output_dir / INFERENCE_COMMAND_FILENAME
+        fp.write_text("#!/usr/bin/env bash\n# Sample trajectories for this bundle:\n" + cmd + "\n")
 
 
 @dataclass
 class EncodedQuery:
-    """Everything needed to drive model inference for one task over one index.
+    """Everything needed to drive trajectory generation for one task over one index.
 
     Attributes:
-        task: The relaxed, future-only task configuration.
+        task: The relaxed configuration trajectories will be labeled with.
         index: The validated index dataframe (with labels, if provided).
         model: The model the query was encoded for.
-        payload: The model-specific query payload.
-        relaxations: The relaxations that were applied to produce ``task``.
+        payload: The generation query payload.
+        criteria_fp: The original task criteria file, copied verbatim into the bundle.
     """
 
     task: RelaxedTaskConfig
     index: pl.DataFrame
     model: ModelSpec
-    payload: Any
-    relaxations: dict[str, Any] = field(default_factory=dict)
+    payload: ARQuery
+    criteria_fp: Path | None = None
+    options: EncodeOptions = field(default_factory=EncodeOptions)
 
     @property
     def task_tree(self) -> str:
@@ -102,64 +218,52 @@ class EncodedQuery:
             print_ACES(self.task)
         return strio.getvalue()
 
+    @property
+    def report(self) -> str:
+        """A human-readable record of the reduction and its consequences."""
+        lines = [
+            f"# {MODEL_NAME} relaxation report",
+            "",
+            "Decoded quantity: **fraction of valid, determinable sampled trajectories labeled "
+            "positive by the relaxed configuration below** (conditions kept; failing trajectories "
+            "rejected).",
+            "",
+            "Relaxed task (trajectories are labeled with exactly this):",
+            "",
+            "```",
+            self.task_tree.rstrip(),
+            "```",
+            "",
+            f"Generation: {self.payload.n_samples} trajectories/row, advisory horizon "
+            f"{self.payload.horizon_days} days.",
+            "",
+            "Reductions and consequences:",
+            "",
+        ]
+        lines.extend(f"- {note}" for note in self.payload.notes)
+        return "\n".join(lines) + "\n"
+
     def write(self, output_dir: str | Path) -> Path:
-        """Writes the index, task tree, metadata, and model-specific payload into ``output_dir``.
-
-        Args:
-            output_dir: The directory to write into. It is created if it does not exist.
-
-        Returns:
-            The output directory.
-
-        Examples:
-            >>> index = pl.DataFrame({"subject_id": [1], "prediction_time": [datetime(2020, 1, 1)]})
-            >>> encoded = EncodedQuery(
-            ...     task=relax(sample_ACES_cfg),
-            ...     index=index,
-            ...     model=ModelSpec(Path("model")),
-            ...     payload=None,
-            ...     relaxations={"remove_all_criteria": True},
-            ... )
-            >>> print(encoded.task_tree)
-            input.end; **Prediction Time**
-            └── (+1 day, 0:00:00) gap.end (no icu_admission, discharge_or_death)
-                └── (next discharge_or_death) target.end; **Label: Presence of death**
-            <BLANKLINE>
-
-        Writing the generic files succeeds, but the payload serialization is model-specific and not yet
-        implemented:
-
-            >>> with tempfile.TemporaryDirectory() as tmp:
-            ...     encoded.write(tmp)
-            Traceback (most recent call last):
-                ...
-            NotImplementedError: Serialization of MEDS-EIC-AR query payloads is not yet implemented.
-            >>> with tempfile.TemporaryDirectory() as tmp, patch(f"{__name__}.write_payload"):
-            ...     out = encoded.write(tmp)
-            ...     print_directory(out)
-            ...     print(json.loads((out / "metadata.json").read_text()))
-            ├── index.parquet
-            ├── metadata.json
-            └── task_tree.txt
-            {'model': 'MEDS-EIC-AR', 'model_dir': 'model', 'relaxations': {'remove_all_criteria': True},
-             'n_index_rows': 1, 'has_labels': False}
-        """
+        """Writes the index, task copy, tree, metadata, report, and query payload into ``output_dir``."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         self.index.write_parquet(output_dir / INDEX_FILENAME)
         (output_dir / TASK_TREE_FILENAME).write_text(self.task_tree)
+        (output_dir / REPORT_FILENAME).write_text(self.report)
         metadata = {
             "model": MODEL_NAME,
             "model_dir": str(self.model.model_dir),
-            "relaxations": self.relaxations,
             "n_index_rows": len(self.index),
             "has_labels": has_labels(self.index),
+            "n_samples": self.payload.n_samples,
+            "horizon_days": self.payload.horizon_days,
         }
         (output_dir / METADATA_FILENAME).write_text(json.dumps(metadata, indent=2))
 
-        write_payload(self.payload, output_dir)
-
+        if self.model.vocabulary is not None:
+            (output_dir / "vocabulary.json").write_text(json.dumps(sorted(self.model.vocabulary)))
+        write_payload(self.payload, output_dir, self.model, self.criteria_fp)
         return output_dir
 
 
@@ -167,39 +271,50 @@ def encode(
     task_cfg: TaskExtractorConfig,
     model: ModelSpec,
     index_df: pl.DataFrame,
-    relaxations: Mapping[str, Any] | None = None,
+    options: EncodeOptions | Mapping[str, Any] | None = None,
+    criteria_fp: str | Path | None = None,
 ) -> EncodedQuery:
-    """Encodes a future-only ACES task over an index into the model's query format.
+    """Encodes a future-only ACES task over an index into a generation bundle.
 
     Args:
         task_cfg: The (raw) ACES task configuration. It must be guaranteeably future-only.
         model: The model to encode for.
-        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows to run inference over.
-        relaxations: Relaxations to apply, by name, before translation (see ``aces_relaxations.relax``).
+        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows to generate from.
+        options: Encode options (an :class:`EncodeOptions` or a mapping of its fields).
+        criteria_fp: The task criteria file, copied into the bundle so decode can re-derive the
+            relaxed configuration. Required for a bundle that will actually be decoded.
 
     Returns:
         The encoded query.
 
-    Raises:
-        ValueError: If the index is malformed or the task is not future-only.
-        NotImplementedError: The model-specific translation is not yet implemented.
-
     Examples:
         >>> index = pl.DataFrame({"subject_id": [1], "prediction_time": [datetime(2020, 1, 1)]})
-        >>> encode(sample_ACES_cfg, ModelSpec(Path(".")), index, {"remove_all_criteria": True})
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: Translation of relaxed ACES configurations into MEDS-EIC-AR queries is not yet
-        implemented.
-
-    Validation runs before translation:
-
-        >>> encode(sample_ACES_cfg, ModelSpec(Path(".")), pl.DataFrame({"subject_id": [1]}))
-        Traceback (most recent call last):
-            ...
-        ValueError: Index is missing required columns: ['prediction_time'].
+        >>> encoded = encode(sample_ACES_cfg, sample_model, index, criteria_fp=sample_task_criteria_fp)
+        >>> encoded.payload.horizon_days
+        31.0
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     out = encoded.write(tmp)
+        ...     print_directory(out)
+        ├── index.parquet
+        ├── metadata.json
+        ├── query.json
+        ├── relaxation_report.md
+        ├── task_criteria.yaml
+        ├── task_tree.txt
+        └── vocabulary.json
     """
+    if options is None:
+        options = EncodeOptions()
+    elif not isinstance(options, EncodeOptions):
+        options = EncodeOptions(**dict(options))
+
     index_df = validate_index(index_df)
-    relaxed = relax(task_cfg, relaxations)
-    payload = to_model_query(relaxed, model)
-    return EncodedQuery(relaxed, index_df, model, payload, dict(relaxations or {}))
+    payload, relaxed = to_model_query(task_cfg, model, options)
+    return EncodedQuery(
+        relaxed,
+        index_df,
+        model,
+        payload,
+        criteria_fp=Path(criteria_fp) if criteria_fp else None,
+        options=options,
+    )

@@ -10,8 +10,19 @@ from unittest.mock import patch
 import polars as pl
 import pytest
 from aces.config import TaskExtractorConfig
-from aces_relaxations import relax
+from aces_relaxations import print_ACES, relax
 from omegaconf import DictConfig, OmegaConf
+
+from aces_to_meds_eic_ar.model import ModelSpec
+
+SAMPLE_VOCABULARY = [
+    "ICU_ADMISSION",
+    "ICU_DISCHARGE",
+    "MEDS_DEATH",
+    "HR//value_[-inf,60.0)",
+    "HR//value_[60.0,100.0)",
+    "HR//value_[100.0,inf)",
+]
 
 SAMPLE_TASK_CRITERIA = {
     "predicates": {
@@ -68,6 +79,7 @@ def _setup_doctest_namespace(
     sample_task_criteria_fp: Path,
     sample_ACES_cfg: TaskExtractorConfig,
 ):
+    sample_model = ModelSpec(Path("model"), metadata={"vocabulary": SAMPLE_VOCABULARY})
     doctest_namespace.update(
         {
             "datetime": datetime,
@@ -80,5 +92,8 @@ def _setup_doctest_namespace(
             "relax": relax,
             "sample_task_criteria_fp": sample_task_criteria_fp,
             "sample_ACES_cfg": sample_ACES_cfg,
+            "sample_model": sample_model,
+            "ModelSpec": ModelSpec,
+            "print_ACES": print_ACES,
         }
     )

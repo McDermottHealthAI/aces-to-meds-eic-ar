@@ -17,11 +17,6 @@ This is one of a family of ACES-to-model converters (`aces-to-meds-eic-ar`, `ace
 [`aces-relaxations`](https://github.com/McDermottHealthAI/aces-relaxations) to bring an arbitrary
 future-only ACES task into each model's reduced query language.
 
-> [!WARNING]
-> This package is a scaffold. The model-independent plumbing (index validation, relaxation, output bundle,
-> prediction assembly, CLIs) is implemented and tested; the model-specific translation and parsing steps
-> raise `NotImplementedError` and are the next thing to build.
-
 ## Quick start
 
 This project uses [`uv`](https://docs.astral.sh/uv/) for dependency management. To get set up:
@@ -42,104 +37,118 @@ uv run pytest -v
 See [`CONTRIBUTORS.md`](CONTRIBUTORS.md) for the full development guide (build system, testing
 conventions, code style, PR workflow).
 
-## The converter API
+## The three-step workflow
 
-Every converter in the family exposes the same two operations, as Python functions and as CLIs.
+```text
+encode (this package)  ->  trajectory generation (the model's environment)  ->  decode (this package)
+```
 
-### `encode`: task + model + index → model-specific query bundle
+### 1. `encode`: task(s) + model + index → generation bundle
 
 ```python
 from aces.config import TaskExtractorConfig
 import polars as pl
 from aces_to_meds_eic_ar import ModelSpec, encode
 
-task_cfg = TaskExtractorConfig.load("task.yaml", "predicates.yaml")
+task_cfg = TaskExtractorConfig.load("task.yaml")
 model = ModelSpec.from_dir("/path/to/trained/model")
-# The index has subject_id and prediction_time columns, and optionally boolean_value.
-index_df = pl.read_parquet("index.parquet")
+index_df = pl.read_parquet("index.parquet")  # subject_id, prediction_time[, boolean_value]
 
-encoded = encode(
-    task_cfg,
-    model,
-    index_df,
-    relaxations={"remove_all_criteria": True, "collapse_temporal_gap_windows": True},
-)
-encoded.write("/path/to/query_bundle")
+encoded = encode(task_cfg, model, index_df, criteria_fp="task.yaml")
+encoded.write("/path/to/bundle")
 ```
 
-`encode` validates the index (which may or may not carry `boolean_value` labels), checks the task is
-guaranteeably future-only, applies the requested relaxations, and translates the relaxed task into the
-model's query language. `EncodedQuery.write` produces a directory containing:
+Because an autoregressive model answers by *sampling futures and labeling them*, almost nothing of
+the task is given up: **conditions are kept** — trajectories violating an inclusion/exclusion
+criterion are rejected at decode time — and the window structure is evaluated literally on each
+sampled trajectory. The only reductions are the ones tokenization forces:
 
-| File               | Contents                                                               |
-| ------------------ | ---------------------------------------------------------------------- |
-| `index.parquet`    | The validated index rows, in order.                                    |
-| `task_tree.txt`    | The relaxed task rendered as a window tree (for humans and for diffs). |
-| `metadata.json`    | Model name / directory, relaxations applied, row count, label flag.    |
-| model-specific ... | The query payload the model's inference entry point consumes.          |
+- predicates are rewritten into the codes the model can emit (`restrict_to_vocabulary`), with
+  value-constrained predicates mapped onto quantized value-bin codes
+  (`HR//value_[100.0,120.0)`-style, via `aces-relaxations`' `quantized_value_codes`);
+- a predicate matching no emittable code is kept: on generated futures it simply never occurs (a
+  stated semantics, recorded in the bundle's `relaxation_report.md`);
+- the task is pruned to the future of the prediction time (`strip_to_relevant_windows`), and an
+  *advisory generation horizon* is derived from the window structure (temporal extents summed;
+  event-bounded hops budgeted; record-end windows unbounded).
 
-### `decode`: inference output + index → MEDS predictions
+**Multi-task bundles** (`encode_tasks`, or the CLI's `tasks_fp=`) share ONE generation pass across
+many tasks over the same dataset: the bundle's `index.parquet` is the union of every task's unique
+`(subject_id, prediction_time)` rows and `request.json` the shared generation request (max horizon
+and n_samples); each task keeps its own sub-bundle under `tasks/<name>/` and labels the same shared
+trajectories with its own configuration.
+
+### 2. Trajectory generation: bundle → `trajectories/`
+
+Generation is owned by the model's environment. Any runner satisfying the contract works: read
+`index.parquet` (+ `request.json`), sample `n_samples` futures per row, and fill the bundle's
+`trajectories/` directory with one parquet per trajectory index (`0.parquet`, `1.parquet`, ...),
+each holding every row's sampled future as MEDS-like events:
+
+| column            | meaning                                          |
+| ----------------- | ------------------------------------------------ |
+| `subject_id`      | Row identity (paired with `prediction_time`).     |
+| `prediction_time` | The row's prediction time.                        |
+| `time`            | Event timestamp (after the prediction time).      |
+| `code`            | Emitted code (value-quantized codes included).    |
+| `numeric_value`   | Optional numeric value.                           |
+
+The runner also records `inference_stats.json` — `gpu_seconds` (wall time of the generation process
+times the GPUs it occupied: a parallelism-invariant cost), `n_rows_scored`, and derived per-row
+figures. [`scripts/meicar_run_bundle.py`](scripts/meicar_run_bundle.py) is a reference runner
+driving [`MEDS_EIC_AR`](https://github.com/mmcdermott/MEDS_EIC_AR)'s `MEICAR_generate_trajectories`.
+
+### 3. `decode`: bundle (with trajectories) → predictions
 
 ```python
 from aces_to_meds_eic_ar import decode
 
-predictions = decode("/path/to/inference/output", index_df, threshold=0.5)
+predictions = decode("/path/to/bundle", index_df, threshold=0.5)
 ```
 
-`decode` parses the model's raw output into a score per index row and returns the index with
-`predicted_boolean_probability` and `predicted_boolean_value` columns appended (the columns expected by
-[`meds-evaluation`](https://github.com/kamilest/meds-evaluation)). Every index row must be scored exactly
-once.
+Each trajectory is labeled with the re-derived relaxed configuration via
+[`MEDS_trajectory_evaluation`](https://github.com/mmcdermott/MEDS_trajectory_evaluation)'s
+`label_trajectories` (each call on a fresh deep copy — ACES accumulates window offsets across
+queries, see MEDS_trajectory_evaluation#45). Per row:
+
+```text
+P = positives / (valid AND determinable trajectories)
+```
+
+- *valid*: the trajectory satisfies every kept criterion (and realizes every window);
+- *determinable*: the label window resolves within the generated span (an event-bounded window whose
+  bounding event never appears is undeterminable);
+- a row whose every trajectory is rejected **abstains** — null probability and predicted value,
+  flagged by the per-row counts (`n_trajectories`, `n_valid`, `n_determinable`, `n_positive`)
+  carried in the output.
+
+> [!IMPORTANT]
+> For TEMPORAL label windows, ACES resolves the window on however much future exists — a trajectory
+> shorter than the horizon counts zero occurrences rather than abstaining, biasing labels negative.
+> Generation must cover the bundle's advisory `horizon_days` (pinned by a regression test).
+
+**Cost attribution** (`task_costs`): the shared run's actual GPU-hours are reported once; each task
+additionally gets a *standalone* cost — `gpu_seconds_per_row x its own row count` — the fair "if you
+had run only this task" figure.
 
 ### CLIs
 
 ```bash
-ACES_to_MEDS_EIC_AR_encode task.criteria_fp=task.yaml task.predicates_fp=predicates.yaml \
-	model_dir=/path/to/model index_fp=index.parquet output_dir=/path/to/query_bundle \
-	relaxations.remove_all_criteria=true relaxations.collapse_temporal_gap_windows=true
-
-ACES_to_MEDS_EIC_AR_decode inference_output_fp=/path/to/inference/output \
-	index_fp=/path/to/query_bundle/index.parquet output_fp=predictions.parquet
+ACES_to_MEDS_EIC_AR_encode tasks_fp=tasks.yaml model_dir=/path/to/model output_dir=/path/to/bundle
+# ...run the model's trajectory generator on the bundle...
+ACES_to_MEDS_EIC_AR_decode inference_output_fp=/path/to/bundle task=my_task \
+    output_fp=predictions.parquet
 ```
 
-Both are [Hydra](https://hydra.cc/) applications; see
-[`configs/encode.yaml`](src/aces_to_meds_eic_ar/configs/encode.yaml) and
-[`configs/decode.yaml`](src/aces_to_meds_eic_ar/configs/decode.yaml) for every parameter. Parameterized relaxations
-take mappings, e.g. `relaxations.simplify_constraints.ever_cutoff=2`.
+Single-task mode uses `task.criteria_fp=` + `index_fp=` instead of `tasks_fp=`.
 
-## Target query language: MEDS-EIC-AR
+## Correctness
 
-MEDS-EIC-AR is an "everything-is-code" autoregressive model over MEDS data: numeric values are quantized and
-joined with their codes into a single token vocabulary, and the model generates future MEDS events from a
-subject's history up to the prediction time (`pt`). Zero-shot inference samples `N` future trajectories and
-labels each one against a (relaxed) ACES configuration using
-[`MEDS_trajectory_evaluation`](https://github.com/mmcdermott/MEDS_trajectory_evaluation); the prediction is
-the fraction of valid, determinable trajectories that are labeled positive. Its reduced query language is
-therefore:
-
-```
-(relaxed ACES config, generation budget: max tokens / time horizon, n_samples)
-```
-
-Translating an ACES task therefore requires:
-
-- The relaxed configuration itself is the query. Relaxations trade labeling fidelity for generation cost:
-    `remove_all_criteria` avoids discarding trajectories on post-input criteria, `collapse_temporal_gap_windows`
-    shortens the generation needed to resolve the label, and `remove_post_label_windows` drops censoring
-    protection windows that would otherwise extend generation.
-- The generation budget is derived from the label window: a fixed horizon for temporal ends, or a stopping
-    predicate for event-bounded ends.
-- Predicates are evaluated on generated MEDS events, so value-based predicates must map onto the quantized
-    value-with-code tokens the model can emit, and out-of-vocabulary codes onto approximate in-vocabulary
-    forms (planned `aces-relaxations` relaxations).
-
-The model-specific pieces live in three functions, currently stubs:
-
-| Function                                 | Responsibility                                                                 |
-| ---------------------------------------- | ------------------------------------------------------------------------------ |
-| `encode.to_model_query(task, model)`     | Relaxed ACES config → MEDS-EIC-AR generation config + labeling config payload  |
-| `encode.write_payload(payload, out_dir)` | Serialize the payload into the query bundle                                    |
-| `decode.parse_inference_output(output)`  | Labeled generated trajectories → one score per `(subject_id, prediction_time)` |
+`tests/test_decode_correctness.py` samples trajectories from known Poisson processes, so every
+decoded quantity has an analytic value: the label probability, the condition-rejection rate, and —
+via memorylessness — conditional label probabilities. The suite pins, among others, that a
+label-coupled condition (a gap forbidding the label code — the case conditional-independence
+relaxations get provably wrong) is honored natively with the exact analytic acceptance rate.
 
 ## Repository management
 
