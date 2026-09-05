@@ -81,6 +81,8 @@ class ARQuery:
         quantized_values: Whether value-constrained predicates were mapped onto quantized value-bin
             codes.
         remove_post_label_windows: Whether post-label windows were dropped at encode time.
+        marginal_draws: Code substitutions per trajectory sample for marginal predicates (trajectory
+            sampling dominates cost, so extra draws cheaply shrink the code-draw variance component).
         notes: Human-readable records of every reduction and its consequences.
 
     Examples:
@@ -94,6 +96,7 @@ class ARQuery:
 
     n_samples: int = 16
     horizon_days: float | None = None
+    marginal_draws: int = 8
     unmatched: str = "keep"
     quantized_values: bool = True
     remove_post_label_windows: bool = False
@@ -104,6 +107,7 @@ class ARQuery:
         return {
             "n_samples": self.n_samples,
             "horizon_days": self.horizon_days,
+            "marginal_draws": self.marginal_draws,
             "unmatched": self.unmatched,
             "quantized_values": self.quantized_values,
             "remove_post_label_windows": self.remove_post_label_windows,

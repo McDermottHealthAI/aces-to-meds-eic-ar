@@ -60,15 +60,19 @@ def label_trajectory_samples(
     index_filter: pl.DataFrame | None = None,
     vocabulary: list[str] | None = None,
     seed: int = 0,
+    marginal_draws: int = 8,
 ) -> pl.DataFrame:
     """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
 
     Out-of-vocabulary predicates carrying the marginal sentinel are assumed IID with the vocabulary:
-    for each trajectory sample, every marginal predicate is substituted with an independently drawn
-    in-vocabulary code (held fixed within the sample), and the sample is labeled under that
-    substitution. Because the decoded probability is a double expectation — over trajectories and
-    over the unknown code — pairing one fresh code draw with each trajectory sample marginalizes both
-    at once, unbiasedly, at no extra labeling cost.
+    each trajectory sample is labeled under ``marginal_draws`` independent code substitutions (drawn
+    without replacement per sample; each draw fixed across the sample), and every (sample, draw)
+    labeling counts as one replicate in the aggregation. Because the decoded probability is a double
+    expectation — over trajectories and over the unknown code — and trajectory sampling is by far the
+    expensive step, extra code draws per trajectory cheaply shrink the code-draw (within-trajectory)
+    variance component: Var = between/N + within/(N*K), and for marginal predicates over
+    heterogeneous vocabularies the within term dominates. Labeling cost scales with ``marginal_draws``
+    only when the configuration actually carries marginal predicates.
 
     Args:
         trajectory_fps: One parquet per sampled trajectory.
@@ -79,6 +83,8 @@ def label_trajectory_samples(
         vocabulary: The codes marginal predicates are drawn from; required when the configuration
             carries any marginal predicate.
         seed: The RNG seed for the marginal code draws.
+        marginal_draws: Code substitutions per trajectory sample (ignored without marginal
+            predicates).
 
     Returns:
         One row per ``(subject_id, prediction_time)`` with counts (``n_trajectories``, ``n_valid``,
@@ -91,19 +97,25 @@ def label_trajectory_samples(
             f"Predicates {marginals} carry the marginal sentinel but no vocabulary was provided to "
             "draw their substitute codes from."
         )
+    n_draws = max(int(marginal_draws), 1) if marginals else 1
     rng = np.random.default_rng(seed)
     per_sample = []
     for i, fp in enumerate(trajectory_fps):
         traj = pl.read_parquet(fp)
         if index_filter is not None:
             traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
-        # ACES accumulates into each window bound's offset on every query, so a config reused across
-        # calls silently shifts its windows; label each sample with a fresh deep copy.
-        cfg_i = copy.deepcopy(relaxed_cfg)
-        for name in marginals:
-            cfg_i.plain_predicates[name].code = str(vocabulary[rng.integers(len(vocabulary))])
-        labels = label_trajectories(traj, cfg_i)
-        per_sample.append(labels.with_columns(pl.lit(i).alias("sample_id")))
+        draws = {
+            name: rng.choice(len(vocabulary), size=n_draws, replace=n_draws > len(vocabulary))
+            for name in marginals
+        }
+        for k in range(n_draws):
+            # ACES accumulates into each window bound's offset on every query, so a config reused
+            # across calls silently shifts its windows; label each replicate with a fresh deep copy.
+            cfg_ik = copy.deepcopy(relaxed_cfg)
+            for name in marginals:
+                cfg_ik.plain_predicates[name].code = str(vocabulary[draws[name][k]])
+            labels = label_trajectories(traj, cfg_ik)
+            per_sample.append(labels.with_columns(pl.lit(i * n_draws + k).alias("sample_id")))
     all_labels = pl.concat(per_sample)
 
     determinable = pl.col("valid") & pl.col("determinable").fill_null(False)
@@ -147,6 +159,7 @@ def parse_inference_output(
     if options is None:
         options = EncodeOptions(
             n_samples=query.n_samples,
+            marginal_draws=getattr(query, "marginal_draws", 8),
             unmatched=query.unmatched,
             quantized_values=query.quantized_values,
             remove_post_label_windows=query.remove_post_label_windows,
