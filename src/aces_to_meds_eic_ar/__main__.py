@@ -44,6 +44,10 @@ def run_encode(cfg: DictConfig) -> Path:
         bundle = encode_tasks(task_cfgs, model, index_dfs, options, criteria_fps)
         return bundle.write(cfg.output_dir)
 
+    if not cfg.task.get("criteria_fp") or not cfg.get("index_fp"):
+        raise ValueError(
+            "Provide either tasks_fp= (multi-task) or both task.criteria_fp= and index_fp= (single-task)."
+        )
     task_cfg = TaskExtractorConfig.load(cfg.task.criteria_fp, cfg.task.get("predicates_fp"))
     index_df = pl.read_parquet(cfg.index_fp)
     encoded = encode(task_cfg, model, index_df, options, criteria_fp=cfg.task.criteria_fp)
@@ -58,6 +62,8 @@ def run_decode(cfg: DictConfig) -> Path:
         if costs is not None:
             Path(cfg.output_fp).with_suffix(".costs.json").write_text(json.dumps(costs, indent=2))
     else:
+        if not cfg.get("index_fp"):
+            raise ValueError("Provide either task= (multi-task bundle) or index_fp= (single-task).")
         index_df = pl.read_parquet(cfg.index_fp)
         predictions = decode(cfg.inference_output_fp, index_df, threshold=cfg.threshold)
 

@@ -36,6 +36,7 @@ from aces_relaxations import (
     remove_post_label_windows,
     restrict_to_vocabulary,
     strip_to_relevant_windows,
+    validate_future_only,
     vocabulary_matches,
 )
 
@@ -109,6 +110,7 @@ def to_model_query(
           never occur (labels behave as if the event never happens)"]
     """
     options = options or EncodeOptions()
+    validate_future_only(task_cfg)
     task_cfg = copy.deepcopy(task_cfg)
     notes: list[str] = [
         "conditions are KEPT: trajectories failing a criterion are rejected at decode time rather "
@@ -245,6 +247,11 @@ class EncodedQuery:
 
     def write(self, output_dir: str | Path) -> Path:
         """Writes the index, task copy, tree, metadata, report, and query payload into ``output_dir``."""
+        if self.criteria_fp is None:
+            raise ValueError(
+                "Writing a bundle requires criteria_fp (the original task criteria file): decode "
+                "re-derives the relaxed configuration from the bundled copy."
+            )
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 

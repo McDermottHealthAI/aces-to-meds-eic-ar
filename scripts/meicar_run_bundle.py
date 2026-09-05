@@ -47,9 +47,12 @@ def main() -> None:
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--meicar-cmd", required=True, help="path to MEICAR_generate_trajectories")
     ap.add_argument("--splits", default="held_out", help="comma list; rows are routed to their split")
-    ap.add_argument("--meds-data-dir", default=None,
-                    help="raw MEDS data root (data/<split>/*.parquet) used to route index rows to splits; "
-                    "required when more than one split is given")
+    ap.add_argument(
+        "--meds-data-dir",
+        default=None,
+        help="raw MEDS data root (data/<split>/*.parquet) used to route index rows to splits; "
+        "required when more than one split is given",
+    )
     ap.add_argument("--n-samples", type=int, default=None, help="override the bundle's n_samples")
     ap.add_argument("--max-new-tokens", type=int, default=None, help="rolling-generation budget")
     args, extra = ap.parse_known_args()
@@ -60,6 +63,15 @@ def main() -> None:
     query = json.loads((request_fp if request_fp.is_file() else bundle / "query.json").read_text())
     index = pl.read_parquet(bundle / "index.parquet")
     n_samples = args.n_samples or query.get("n_samples", 16)
+    horizon_days = query.get("horizon_days")
+    if args.max_new_tokens is None:
+        print(
+            f"WARNING: the bundle's advisory generation horizon is {horizon_days} days but no "
+            "--max-new-tokens budget was given; generation runs on the model's default budget, and "
+            "trajectories shorter than the horizon bias TEMPORAL labels negative (they count zero "
+            "occurrences rather than abstaining).",
+            file=sys.stderr,
+        )
 
     splits = [sp.strip() for sp in args.splits.split(",") if sp.strip()]
     with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +87,7 @@ def main() -> None:
         else:
             if not args.meds_data_dir:
                 sys.exit("--meds-data-dir is required with multiple splits (to route rows to splits)")
+            routed = 0
             for sp in splits:
                 members = pl.concat(
                     [
@@ -82,8 +95,13 @@ def main() -> None:
                         for f in sorted((Path(args.meds_data_dir) / "data" / sp).glob("*.parquet"))
                     ]
                 ).collect()["subject_id"]
-                labels.filter(pl.col("subject_id").is_in(members)).write_parquet(
-                    labels_dir / f"{sp}.parquet"
+                part = labels.filter(pl.col("subject_id").is_in(members))
+                part.write_parquet(labels_dir / f"{sp}.parquet")
+                routed += part.height
+            if routed != len(labels):
+                sys.exit(
+                    f"{len(labels) - routed} index row(s) belong to none of the splits {splits}; "
+                    "generation would silently skip them. Add their splits or fix --meds-data-dir."
                 )
 
         out_dir = Path(tmp) / "generated"
@@ -128,6 +146,8 @@ def main() -> None:
             moved += 1
 
     stats = {
+        "horizon_days": horizon_days,
+        "max_new_tokens": args.max_new_tokens,
         "wall_seconds": wall,
         "n_gpus": n_gpus,
         "gpu_seconds": wall * n_gpus,

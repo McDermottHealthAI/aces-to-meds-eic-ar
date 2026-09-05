@@ -47,12 +47,17 @@ def trajectory_files(trajectories_dir: str | Path) -> list[Path]:
     return sorted(Path(trajectories_dir).rglob("*.parquet"))
 
 
-def label_trajectory_samples(trajectory_fps: list[Path], relaxed_cfg) -> pl.DataFrame:
+def label_trajectory_samples(
+    trajectory_fps: list[Path], relaxed_cfg, index_filter: pl.DataFrame | None = None
+) -> pl.DataFrame:
     """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
 
     Args:
         trajectory_fps: One parquet per sampled trajectory.
         relaxed_cfg: The relaxed (future-only, re-rooted) task configuration.
+        index_filter: When given, each trajectory frame is restricted to these
+            ``(subject_id, prediction_time)`` rows before labeling (a multi-task bundle's shared
+            trajectories cover the union index; a task only pays to label its own rows).
 
     Returns:
         One row per ``(subject_id, prediction_time)`` with counts (``n_trajectories``, ``n_valid``,
@@ -62,6 +67,8 @@ def label_trajectory_samples(trajectory_fps: list[Path], relaxed_cfg) -> pl.Data
     per_sample = []
     for i, fp in enumerate(trajectory_fps):
         traj = pl.read_parquet(fp)
+        if index_filter is not None:
+            traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
         # ACES accumulates into each window bound's offset on every query, so a config reused across
         # calls silently shifts its windows; label each sample with a fresh deep copy.
         labels = label_trajectories(traj, copy.deepcopy(relaxed_cfg))
@@ -159,6 +166,12 @@ def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: 
             ...
         ValueError: 1 index row(s) have no trajectories at all.
     """
+    n_duplicates = len(scores) - scores.select(INDEX_COLUMNS).n_unique()
+    if n_duplicates:
+        raise ValueError(f"Scores have {n_duplicates} duplicate ({', '.join(INDEX_COLUMNS)}) row(s).")
+    n_extra = len(scores.join(index_df, on=INDEX_COLUMNS, how="anti"))
+    if n_extra:
+        raise ValueError(f"{n_extra} score row(s) are not in the index.")
     joined = index_df.join(scores, on=INDEX_COLUMNS, how="left", maintain_order="left")
     n_missing = joined[N_TRAJECTORIES].null_count()
     if n_missing:

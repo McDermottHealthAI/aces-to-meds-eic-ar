@@ -51,7 +51,8 @@ def generation_horizon_days(task_cfg: RelaxedTaskConfig, event_bound_budget_days
         for child in node.children:
             bound = getattr(child, "endpoint_expr", None)
             if isinstance(bound, TemporalWindowBounds):
-                step = abs(bound.window_size / timedelta(days=1))
+                # a look-back hop reaches no further into the future than its anchor
+                step = max(bound.window_size / timedelta(days=1), 0.0)
             elif bound is None:
                 step = 0.0
             elif getattr(bound, "end_event", "").lstrip("-").startswith("_RECORD"):
@@ -135,6 +136,4 @@ def load_bundled_task(bundle_or_task_dir: str | Path) -> TaskExtractorConfig:
     """Loads the original task configuration copied into a bundle at encode time."""
     d = Path(bundle_or_task_dir)
     predicates_fp = d / PREDICATES_FILENAME
-    return TaskExtractorConfig.load(
-        d / CRITERIA_FILENAME, predicates_fp if predicates_fp.is_file() else None
-    )
+    return TaskExtractorConfig.load(d / CRITERIA_FILENAME, predicates_fp if predicates_fp.is_file() else None)

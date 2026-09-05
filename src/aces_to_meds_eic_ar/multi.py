@@ -87,8 +87,9 @@ class MultiTaskBundle:
         self.index.write_parquet(output_dir / INDEX_FILENAME)
         request = self.request
         (output_dir / REQUEST_FILENAME).write_text(
-            json.dumps({**request.to_dict(), "tasks": sorted(self.tasks), "n_index_rows": len(self.index)},
-                       indent=2)
+            json.dumps(
+                {**request.to_dict(), "tasks": sorted(self.tasks), "n_index_rows": len(self.index)}, indent=2
+            )
         )
         (output_dir / METADATA_FILENAME).write_text(
             json.dumps(
@@ -133,8 +134,14 @@ def encode_tasks(
             f"Task names differ between configs and indexes: {sorted(task_cfgs)} vs {sorted(index_dfs)}."
         )
     criteria_fps = criteria_fps or {}
+    missing = sorted(set(task_cfgs) - set(criteria_fps))
+    if missing:
+        raise ValueError(
+            f"criteria_fps must cover every task (decode re-derives configs from the bundled copies); "
+            f"missing: {missing}."
+        )
     tasks = {
-        name: encode(task_cfgs[name], model, index_dfs[name], options, criteria_fp=criteria_fps.get(name))
+        name: encode(task_cfgs[name], model, index_dfs[name], options, criteria_fp=criteria_fps[name])
         for name in sorted(task_cfgs)
     }
     return MultiTaskBundle(tasks=tasks, model=model)
@@ -203,7 +210,5 @@ def decode_task(
     if not fps:
         raise FileNotFoundError(f"No trajectory parquets under {bundle_dir / TRAJECTORIES_DIRNAME}.")
     task_index = pl.read_parquet(task_dir / INDEX_FILENAME)
-    scores = label_trajectory_samples(fps, relaxed).join(
-        task_index.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi"
-    )
+    scores = label_trajectory_samples(fps, relaxed, index_filter=task_index)
     return attach_predictions(task_index, scores, threshold)
