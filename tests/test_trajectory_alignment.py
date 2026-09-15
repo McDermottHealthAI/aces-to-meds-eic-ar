@@ -52,10 +52,9 @@ EVENT_HORIZON_DAYS = 180.0  # how far event-bounded windows are given to resolve
 N_FILES = 8  # trajectory samples per index row (one parquet each), as a runner writes them
 N_PSEUDO_ROWS = 50  # replicates of each world row posing as distinct index rows
 MARGINAL_DRAWS = 8
-# A label window written backward from a later endpoint (``start: end - 1d``) crashes the upstream labeler,
-# which reads the label from the window's ``end`` node while an end-rooted window's own node is its ``start``
-# (MEDS_trajectory_evaluation, label.py). Look-back renderings are excluded until that is fixed upstream.
-LOOKBACK_LABELS = False
+# A label window written backward from a later endpoint (``start: end - 1d``) needs the upstream labeler fix
+# for end-rooted label windows (mmcdermott/MEDS_trajectory_evaluation#46); this pins the fix branch.
+LOOKBACK_LABELS = True
 
 PROPERTY_SETTINGS = settings(
     deadline=None,
@@ -148,6 +147,8 @@ class Decoration:
         sets_as_any: Multi-code sets as ``any`` lists instead of ``or(...)`` derived predicates.
         input_constraints: Cohort criteria on the (pre-prediction-time) input window.
         shadow_gap: A second copy of the gap criterion as its own branch.
+        criteria_on_sibling: The gap criterion lives *only* on a sibling branch of the label's path (the gap
+            windows on the path carry none), so a converter that keeps only the label's path loses it.
         vacuous_target_constraint: An "at least zero" criterion on the label window.
         lookback_label: A fixed-duration label window after a fixed gap written backward from a span's end.
         trailing_window: An unconstrained window after the label window.
@@ -168,6 +169,7 @@ class Decoration:
     vacuous_target_constraint: bool
     lookback_label: bool
     trailing_window: bool
+    criteria_on_sibling: bool = False
     gap_constraints: tuple[tuple[str, str], ...] = ()
     target_constraints: tuple[tuple[str, str], ...] = ()
     oov: frozenset[str] = frozenset()
@@ -230,18 +232,20 @@ def to_aces(task: NativeTask, deco: Decoration) -> TaskExtractorConfig:
             has={label_pred: "(None, 0)"} if deco.input_constraints else {},
         )
     }
+    on_path = {} if deco.criteria_on_sibling else forbid
+    sibling = deco.shadow_gap or deco.criteria_on_sibling
     previous = "input.end"
     if task.gap_bound is not None:
         gap_end = f"start -> {set_predicate('gap_set', task.gap_bound)}"
-        windows["gap_0"] = WindowConfig(previous, gap_end, False, True, has={**forbid, **gap_has})
+        windows["gap_0"] = WindowConfig(previous, gap_end, False, True, has={**on_path, **gap_has})
         previous = "gap_0.end"
-        if deco.shadow_gap:
+        if sibling:
             windows["shadow_gap"] = WindowConfig("input.end", gap_end, False, True, has=dict(forbid))
     for i, hours in enumerate(deco.gap_split(task)):
-        has = {**forbid, **(gap_has if i == 0 else {})}
+        has = {**on_path, **(gap_has if i == 0 else {})}
         windows[f"gap_{i}"] = WindowConfig(previous, f"start + {hours}h", False, True, has=has)
         previous = f"gap_{i}.end"
-    if deco.shadow_gap and task.gap_hours:
+    if sibling and task.gap_hours:
         windows["shadow_gap"] = WindowConfig(
             "input.end", f"start + {task.gap_hours}h", False, True, has=dict(forbid)
         )
@@ -488,6 +492,7 @@ def decorations(draw, task: NativeTask, world: World) -> Decoration:
         vacuous_target_constraint=draw(st.booleans()),
         lookback_label=LOOKBACK_LABELS and draw(st.booleans()),
         trailing_window=draw(st.booleans()),
+        criteria_on_sibling=bool(task.gap_hours or task.gap_bound) and draw(st.booleans()),
         gap_constraints=gap_constraints,
         target_constraints=target_constraints,
         oov=frozenset(world.oov),

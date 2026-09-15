@@ -84,9 +84,10 @@ sampled trajectory. The only reductions are the ones tokenization forces:
     99.9% for a 1,000-code log-spread vocabulary, where K=32 draws cut variance x32.8 (the equivalent
     of x33 more trajectories, paid in CPU labeling only; returns diminish once K approaches
     within/between). `unmatched: keep` retains the older never-occurs reading, and `error` refuses;
-- the task is pruned to the future of the prediction time (`strip_to_relevant_windows`), and an
-    *advisory generation horizon* is derived from the window structure (temporal extents summed;
-    event-bounded hops budgeted; record-end windows unbounded).
+- the task is pruned to the future of the prediction time (`strip_to_future_windows`: *every*
+    window after it is kept, including criteria on branches off the label's path, since a sampled
+    future can fail them), and an *advisory generation horizon* is derived from the window structure
+    (temporal extents summed; event-bounded hops budgeted; record-end windows unbounded).
 
 **Multi-task bundles** (`encode_tasks`, or the CLI's `tasks_fp=`) share ONE generation pass across
 many tasks over the same dataset: the bundle's `index.parquet` is the union of every task's unique

@@ -10,9 +10,9 @@ sampled trajectory). The only reductions are the ones tokenization forces:
    of everything-is-code tokenizations (``HR//value_[100.0,120.0)``); a predicate matching nothing is
    *kept* by default — the model can never emit it, so on generated futures it behaves as a
    never-occurring predicate (a real, stated semantics rather than a dropped one).
-2. ``strip_to_relevant_windows``: the task is re-rooted at the prediction time and pruned to the
-   windows that can matter after it (pre-prediction-time cohort selection already happened when the
-   index was extracted).
+2. ``strip_to_future_windows``: the task is re-rooted at the prediction time and pruned to the
+   windows after it — *every* window after it, including criteria on branches off the label's path
+   (pre-prediction-time cohort selection already happened when the index was extracted).
 
 The bundle carries a verbatim copy of the original task configuration; the decode step re-derives the
 (deterministic) relaxed form rather than round-tripping a serialized config.
@@ -32,10 +32,11 @@ import polars as pl
 from aces.config import TaskExtractorConfig
 from aces_relaxations import (
     RelaxedTaskConfig,
+    WindowNode,
+    prediction_time_node,
     print_ACES,
     remove_post_label_windows,
     restrict_to_vocabulary,
-    strip_to_relevant_windows,
     validate_future_only,
     vocabulary_matches,
 )
@@ -77,6 +78,59 @@ class EncodeOptions:
     unmatched: str = "marginal"
     quantized_values: bool = True
     remove_post_label_windows: bool = False
+
+
+def strip_to_future_windows(task_cfg: TaskExtractorConfig) -> RelaxedTaskConfig:
+    """Re-roots the configuration at the prediction time and keeps every window after it.
+
+    Unlike ``aces_relaxations.strip_to_relevant_windows``, which also drops windows off the path from the
+    prediction time to the label, this keeps criteria on sibling branches: they are cohort criteria a
+    sampled future can fail, and trajectories are rejected on them. Only what precedes the prediction time
+    (cohort selection the index already applied) is dropped.
+
+    Examples:
+        >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"adm": PlainPredicateConfig("A"), "icu": PlainPredicateConfig("I"),
+        ...                 "death": PlainPredicateConfig("D")},
+        ...     trigger=EventConfig("adm"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end",
+        ...                               has={"icu": "(None, 0)"}),
+        ...         "no_icu": WindowConfig("input.end", "start + 3d", False, True, has={"icu": "(None, 0)"}),
+        ...         "target": WindowConfig("input.end", "start + 30d", False, True, label="death"),
+        ...     },
+        ... )
+        >>> print_ACES(strip_to_future_windows(cfg))
+        input.end; **Prediction Time**
+        ├── (+3 days, 0:00:00) no_icu.end (no icu)
+        └── (+30 days, 0:00:00) target.end; **Label: Presence of death**
+    """
+    pt_window_name = task_cfg.index_timestamp_window
+    pt_window = WindowNode(pt_window_name, task_cfg.windows[pt_window_name].index_timestamp)
+    new_root = prediction_time_node(task_cfg)
+
+    relaxed = RelaxedTaskConfig(
+        predicates=copy.deepcopy(task_cfg.predicates),
+        windows=copy.deepcopy(task_cfg.windows),
+        trigger=copy.deepcopy(task_cfg.trigger),
+        label_window=copy.deepcopy(task_cfg.label_window),
+        index_timestamp_window=copy.deepcopy(task_cfg.index_timestamp_window),
+    )
+    root = relaxed.window_nodes[new_root.node_name]
+    root.name = pt_window.node_name
+    root.endpoint_expr = None
+    root.constraints = {}
+    if pt_window.root == "end":
+        relaxed.windows[pt_window_name].has = {}
+    relaxed.window_tree = root
+
+    allowed = set(root.descendants) | {root}
+    relaxed.window_nodes = {v.node_name: v for v in relaxed.window_nodes.values() if v in allowed}
+    for node in relaxed.window_nodes.values():
+        node.parent = node.parent if node.parent in allowed else None
+        node.children = [n for n in node.children if n in allowed]
+    return relaxed
 
 
 def to_model_query(
@@ -154,7 +208,7 @@ def to_model_query(
                         "codes (bins partially overlapping the constraint are included — a weakening)"
                     )
 
-    relaxed = strip_to_relevant_windows(task_cfg)
+    relaxed = strip_to_future_windows(task_cfg)
     if options.remove_post_label_windows:
         relaxed = remove_post_label_windows(relaxed)
         notes.append("post-label windows removed (shortens generation; censoring protection is lost)")

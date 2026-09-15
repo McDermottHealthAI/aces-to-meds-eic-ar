@@ -46,7 +46,7 @@ requires-dist = [
     { name = "es-aces", specifier = ">=0.7.3" },
     { name = "hydra-core", specifier = "~=1.3.2" },
     { name = "meds", specifier = "~=0.4.1" },
-    { name = "meds-trajectory-evaluation" },
+    { name = "meds-trajectory-evaluation", git = "https://github.com/mmcdermott/MEDS_trajectory_evaluation?rev=end-rooted-label-window" },
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "omegaconf" },
     { name = "polars" },
@@ -435,8 +435,8 @@ wheels = [
 
 [[package]]
 name = "meds-trajectory-evaluation"
-version = "0.0.6"
-source = { registry = "https://pypi.org/simple" }
+version = "0.0.7.dev3+gdc4ba46b1"
+source = { git = "https://github.com/mmcdermott/MEDS_trajectory_evaluation?rev=end-rooted-label-window#dc4ba46b13542e30940dfbcee66483916a79bb24" }
 dependencies = [
     { name = "es-aces" },
     { name = "flexible-schema" },
@@ -444,10 +444,6 @@ dependencies = [
     { name = "meds" },
     { name = "meds-transforms" },
     { name = "pytimeparse" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/83/e1/3483917dec07f5a88947fe43a226799cba91a3027b84484695e1af7c7f00/meds_trajectory_evaluation-0.0.6.tar.gz", hash = "sha256:6c1ccbffd4665bfeed8136ff10b842ff51197a32775c0acde44afad4c4bb49f6", size = 129350, upload-time = "2026-04-21T22:56:56.422Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/9d/86/74b6300211faff2f2213a46dcaab6e7052cd44fff97e188a6b36b84348a0/meds_trajectory_evaluation-0.0.6-py3-none-any.whl", hash = "sha256:8a394df0a46dd544737dce9b397bcb0c356f290df98c5d679521245c7614becb", size = 44266, upload-time = "2026-04-21T22:56:54.901Z" },
 ]
 
 [[package]]
