@@ -62,9 +62,10 @@ class EncodeOptions:
         event_bound_budget_days: Days budgeted per event-bounded hop when deriving the advisory
             generation horizon.
         unmatched: Out-of-vocabulary predicate policy: ``"marginal"`` (default; the predicate is
-            assumed IID with the vocabulary — at decode time each trajectory sample is labeled with an
-            independently drawn in-vocabulary code substituted for it, marginalizing by Monte Carlo),
-            ``"keep"`` (the predicate can never match generated events), or ``"error"``.
+            assumed IID with the vocabulary — an independent process distributed as a uniformly drawn
+            in-vocabulary code — and at decode time each trajectory sample is labeled with a drawn
+            code's events taken from an independent sample of the same row, marginalizing by Monte
+            Carlo), ``"keep"`` (the predicate can never match generated events), or ``"error"``.
         quantized_values: Whether to map value-constrained predicates onto quantized value-bin codes.
         remove_post_label_windows: Whether to drop windows after the label (shortens the needed
             generation at the cost of censoring-protection semantics).
@@ -112,8 +113,9 @@ def to_model_query(
         >>> query, relaxed = to_model_query(sample_ACES_cfg, restricted)
         >>> [n for n in query.notes if "death" in n]
         ["vocabulary: predicate 'death' matches no emittable code; assumed IID with the vocabulary —
-          each trajectory sample is labeled with an independently drawn in-vocabulary code substituted
-          for it (marginalized by Monte Carlo)"]
+          each trajectory sample is labeled with the events of an independently drawn in-vocabulary
+          code, taken from an independent sample of the same row, standing in for it (marginalized by
+          Monte Carlo)"]
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
@@ -135,8 +137,9 @@ def to_model_query(
             if not codes and options.unmatched == "marginal":
                 notes.append(
                     f"vocabulary: predicate '{name}' matches no emittable code; assumed IID with the "
-                    "vocabulary — each trajectory sample is labeled with an independently drawn "
-                    "in-vocabulary code substituted for it (marginalized by Monte Carlo)"
+                    "vocabulary — each trajectory sample is labeled with the events of an independently "
+                    "drawn in-vocabulary code, taken from an independent sample of the same row, standing "
+                    "in for it (marginalized by Monte Carlo)"
                 )
             elif not codes and options.unmatched == "keep":
                 notes.append(

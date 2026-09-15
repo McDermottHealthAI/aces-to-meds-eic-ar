@@ -19,11 +19,15 @@ rejected abstains (null probability and predicted value) — it is flagged, not 
 
 import copy
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
 import polars as pl
-from aces_relaxations import MARGINAL_CODE
+from aces.config import DerivedPredicateConfig
+from aces.types import ToEventWindowBounds
+from aces_relaxations import MARGINAL_CODE, predicate_expr
+from aces_relaxations.predicates import ANY_EVENT
 from MEDS_trajectory_evaluation.ACES_config_evaluation.label import label_trajectories
 
 from .encode import EncodeOptions, to_model_query
@@ -49,9 +53,51 @@ def trajectory_files(trajectories_dir: str | Path) -> list[Path]:
     return sorted(Path(trajectories_dir).rglob("*.parquet"))
 
 
+def referenced_predicates(relaxed_cfg) -> set[str]:
+    """The plain predicates the relaxed configuration's windows actually use (labels and criteria).
+
+    That is the criteria, the label, and the bounding events of event-bounded windows. The trigger is not
+    among them: after the task is re-rooted at the prediction time it only selects the cohort, which the
+    index already did.
+
+    Examples:
+        >>> from aces_relaxations import strip_to_relevant_windows
+        >>> sorted(referenced_predicates(strip_to_relevant_windows(sample_ACES_cfg)))
+        ['death', 'icu_admission', 'icu_discharge']
+    """
+    names: set[str] = set()
+    for window in relaxed_cfg.windows.values():
+        names.update(window.has)
+        if window.label:
+            names.add(window.label)
+    for node in relaxed_cfg.window_nodes.values():
+        bound = getattr(node, "endpoint_expr", None)
+        if isinstance(bound, ToEventWindowBounds) and not bound.end_event.lstrip("-").startswith("_RECORD"):
+            names.add(bound.end_event.lstrip("-"))
+    plain: set[str] = set()
+    for name in names:
+        if name == ANY_EVENT:
+            continue
+        if isinstance(relaxed_cfg.predicates[name], DerivedPredicateConfig):
+            plain.update(predicate_expr(relaxed_cfg, name).leaves)
+        else:
+            plain.add(name)
+    return plain
+
+
 def marginal_predicate_names(relaxed_cfg) -> list[str]:
-    """The plain predicates carrying the out-of-vocabulary marginal sentinel."""
-    return sorted(name for name, pred in relaxed_cfg.plain_predicates.items() if pred.code == MARGINAL_CODE)
+    """The plain predicates carrying the out-of-vocabulary marginal sentinel that labeling actually uses."""
+    used = referenced_predicates(relaxed_cfg)
+    return sorted(
+        name
+        for name, pred in relaxed_cfg.plain_predicates.items()
+        if pred.code == MARGINAL_CODE and name in used
+    )
+
+
+def marginal_sentinel(name: str) -> str:
+    """The code the spliced events standing in for a marginal predicate carry."""
+    return f"{MARGINAL_CODE}{name}"
 
 
 def label_trajectory_samples(
@@ -64,15 +110,21 @@ def label_trajectory_samples(
 ) -> pl.DataFrame:
     """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
 
-    Out-of-vocabulary predicates carrying the marginal sentinel are assumed IID with the vocabulary:
-    each trajectory sample is labeled under ``marginal_draws`` independent code substitutions (drawn
-    without replacement per sample; each draw fixed across the sample), and every (sample, draw)
-    labeling counts as one replicate in the aggregation. Because the decoded probability is a double
-    expectation — over trajectories and over the unknown code — and trajectory sampling is by far the
-    expensive step, extra code draws per trajectory cheaply shrink the code-draw (within-trajectory)
-    variance component: Var = between/N + within/(N*K), and for marginal predicates over
-    heterogeneous vocabularies the within term dominates. Labeling cost scales with ``marginal_draws``
-    only when the configuration actually carries marginal predicates.
+    Out-of-vocabulary predicates carrying the marginal sentinel are assumed IID with the vocabulary: an
+    out-of-vocabulary predicate is an *independent* process distributed as a uniformly drawn vocabulary
+    code (the assumption the MOTOR converter makes). Each trajectory sample is labeled under
+    ``marginal_draws`` independent code draws; for each draw, the drawn code's events are taken from an
+    **independent sample** of the same index row (another trajectory file), relabeled with a sentinel
+    code, spliced into the sample being labeled, and the predicate is pointed at that sentinel. Taking
+    the events from another sample is what makes the predicate independent of the sample's own events —
+    substituting the sample's own events of the drawn code would tie the predicate to that code's
+    occurrences (e.g. "``C`` before the first ``X``" would be certain whenever ``X`` draws ``C``). Every
+    (sample, draw) labeling counts as one replicate in the aggregation. Because the decoded probability
+    is a double expectation — over trajectories and over the unknown code — and trajectory sampling is by
+    far the expensive step, extra code draws per trajectory cheaply shrink the code-draw
+    (within-trajectory) variance component: Var = between/N + within/(N*K). Labeling cost scales with
+    ``marginal_draws`` only when the windows actually use a marginal predicate (an out-of-vocabulary
+    trigger does not count: it plays no part after the prediction time).
 
     Args:
         trajectory_fps: One parquet per sampled trajectory.
@@ -99,11 +151,20 @@ def label_trajectory_samples(
         )
     n_draws = max(int(marginal_draws), 1) if marginals else 1
     rng = np.random.default_rng(seed)
-    per_sample = []
-    for i, fp in enumerate(trajectory_fps):
+    frames = []
+    for fp in trajectory_fps:
         traj = pl.read_parquet(fp)
         if index_filter is not None:
             traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
+        frames.append(traj)
+    if marginals and len(frames) < 2:
+        warnings.warn(
+            "A single trajectory sample offers no independent sample to take a marginal predicate's events "
+            "from; falling back to the sample's own events, which ties the predicate to the drawn code.",
+            stacklevel=2,
+        )
+    per_sample = []
+    for i, traj in enumerate(frames):
         draws = {
             name: rng.choice(len(vocabulary), size=n_draws, replace=n_draws > len(vocabulary))
             for name in marginals
@@ -112,9 +173,16 @@ def label_trajectory_samples(
             # ACES accumulates into each window bound's offset on every query, so a config reused
             # across calls silently shifts its windows; label each replicate with a fresh deep copy.
             cfg_ik = copy.deepcopy(relaxed_cfg)
-            for name in marginals:
-                cfg_ik.plain_predicates[name].code = str(vocabulary[draws[name][k]])
-            labels = label_trajectories(traj, cfg_ik)
+            spliced = [traj]
+            for m, name in enumerate(marginals):
+                code = str(vocabulary[draws[name][k]])
+                donor = frames[(i + 1 + k + m) % len(frames)] if len(frames) > 1 else traj
+                copied = donor.filter(pl.col("code") == code).with_columns(
+                    pl.lit(marginal_sentinel(name)).alias("code")
+                )
+                spliced.append(copied.select(traj.columns))
+                cfg_ik.plain_predicates[name].code = marginal_sentinel(name)
+            labels = label_trajectories(pl.concat(spliced) if marginals else traj, cfg_ik)
             per_sample.append(labels.with_columns(pl.lit(i * n_draws + k).alias("sample_id")))
     all_labels = pl.concat(per_sample)
 
