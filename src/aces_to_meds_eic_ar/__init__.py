@@ -13,6 +13,7 @@ the model's reduced query language.
 
 from .decode import attach_predictions, decode, parse_inference_output
 from .encode import EncodedQuery, EncodeOptions, encode, to_model_query, write_payload
+from .expressibility import Assumption, required_assumptions
 from .model import MODEL_NAME, ModelSpec
 from .multi import MultiTaskBundle, decode_task, encode_tasks, read_inference_stats, task_costs
 from .query import ARQuery, generation_horizon_days, load_bundled_task

@@ -22,8 +22,10 @@ dependencies = [
   "hydra-core~=1.3.2",
   "meds~=0.4.1",
   "meds-trajectory-evaluation",
+  "numpy>=2.5.2",
   "omegaconf",
   "polars",
+  "pyyaml>=6.0.3",
 ]
 
 [project.scripts]
@@ -32,13 +34,18 @@ ACES_to_MEDS_EIC_AR_decode = "aces_to_meds_eic_ar.__main__:decode_cli"
 
 [tool.uv.sources]
 aces-relaxations = { git = "https://github.com/McDermottHealthAI/aces-relaxations.git" }
+meds-trajectory-evaluation = { git = "https://github.com/mmcdermott/MEDS_trajectory_evaluation", rev = "end-rooted-label-window" }
 
 [tool.setuptools.package-data]
 aces_to_meds_eic_ar = ["configs/*.yaml"]
 
 [dependency-groups]
 dev = [
-  "pre-commit", "pytest", "pytest-cov", "pretty-print-directory", "yaml_to_disk",
+  "pre-commit",
+  "pytest",
+  "pytest-cov",
+  "pretty-print-directory",
+  "yaml_to_disk",
   # Keep this pin in sync with the `ruff-pre-commit` rev in
   # .pre-commit-config.yaml. If the two drift, `uv run ruff format` and the
   # pre-commit hook can disagree and fight over the same files.
@@ -48,6 +55,7 @@ dev = [
   # additional_dependencies) gives a single source of truth and keeps local
   # `uv run mdformat ...` runs consistent with CI pre-commit runs.
   "shfmt-py==3.12.0.2",
+  "hypothesis>=6.168.0",
 ]
 docs = []
 
