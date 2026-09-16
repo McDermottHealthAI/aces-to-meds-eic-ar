@@ -291,6 +291,11 @@ def analyze(
             continue
         assumptions.add(unmatched)
         if normalized.plain_predicates[name].code == MARGINAL_CODE:
+            if not vocabulary:
+                raise ValueError(
+                    f"Predicate '{name}' is decoded as a marginal, but the model declares an empty vocabulary "
+                    "to draw its stand-in code from."
+                )
             marginals.append(MarginalDraw(name, tuple(vocabulary)))
             notes.append(
                 f"vocabulary: predicate '{name}' matches no emittable code; assumed IID with the vocabulary: "
@@ -393,6 +398,11 @@ def required_assumptions(
         >>> keep = EncodeOptions(unmatched="keep")
         >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model, keep)))
         ['never_occurs']
+        >>> required_assumptions(task(PlainPredicateConfig("LAB//X")), ModelSpec(Path("."), {"vocabulary": []}))
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'label' is decoded as a marginal, but the model declares an empty vocabulary to
+        draw its stand-in code from.
 
         A temporal reach longer than the generated span needs the horizon; one that fits does not:
 
