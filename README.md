@@ -173,6 +173,30 @@ configurations, decoded over sampled streams from a world of *dependent* marked 
 compared with an independent literal evaluation of the task on the same streams — exactly, per
 trajectory, for in-vocabulary tasks.
 
+## What a perfect model determines: native expressibility
+
+An autoregressive model answers by sampling futures and labeling them. A perfect model samples from the
+true conditional law of the future record, so labeling its samples literally is exact for any task *as far
+as a sample says what happened*: dependence between codes, death and what precedes it, and re-occurrences
+are all in the sample. The converter's assumptions are about what a sample cannot say, and
+`required_assumptions(cfg, model, options, generated_horizon_days)` names them as a set:
+
+| `Assumption`       | When                                                                                    | What is assumed                                                               |
+| ------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| *(empty)*          | in-vocabulary predicates, value bounds on bin edges, resolves within the generated span | nothing: each trajectory's label is the literal one                           |
+| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span  | what was not generated would not have changed the label                       |
+| `VALUE_BINS`       | a value constraint not on a bin edge                                                    | partly overlapping bins count as satisfying it (a one-sided weakening)        |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`)                             | it is an independent process distributed as a uniformly drawn vocabulary code |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                 | it never happens                                                              |
+
+Death needs nothing: a trajectory that ends at death is what the task would see on the real record, so the
+three death questions that MOTOR's output cannot determine (a code within a window, given survival through
+it, given death inside it) are exact here. [`docs/native_expressibility.md`](docs/native_expressibility.md)
+lays out the design; `tests/test_trajectory_alignment.py` checks it on worlds richer than the model's
+output (dependent codes, precursors, a valued code, out-of-vocabulary copies), with the model's samples
+*projected* from the world's streams, and pins one gap the world found: the marginal splice is not cut at
+the recipient trajectory's death.
+
 ## Repository management
 
 This repository lives within the

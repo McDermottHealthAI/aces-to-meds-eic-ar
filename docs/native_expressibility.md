@@ -1,0 +1,74 @@
+# Native expressibility: what a perfect MEDS-EIC-AR model determines
+
+This page is the design behind `aces_to_meds_eic_ar.required_assumptions` and
+`tests/test_trajectory_alignment.py`. It is the MEDS-EIC-AR member of a family of three (see the same page
+in `aces-to-motor` and `aces-to-eq`), and the three differ exactly where the models' *outputs* differ.
+
+## The model's output is the future itself, as far as it can say it
+
+An autoregressive trajectory model samples futures given the history up to the prediction time. A
+perfect model samples from the true conditional law of the future record, so a sampled trajectory *is* a
+draw of everything the task could ask about: how codes depend on each other, when death comes and what
+precedes it, how many times a code recurs. Labeling the samples with the task literally, and rejecting
+those that fail its criteria, is exact for any task — **as far as the sample says what happened**. The
+converter's assumptions are all about what a sample cannot say:
+
+| `Assumption`       | When                                                                                                                                     | What is assumed                                                                                                                                                               |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| *(empty set)*      | every predicate the task uses is in the vocabulary, its value constraints fall on bin edges, and it resolves within the generated span   | nothing: each trajectory's label is the literal one                                                                                                                           |
+| `HORIZON`          | the task can look past the generated span: an event-bounded window or gap, a record-end window, or a temporal reach longer than the span | what the model did not generate would not have changed the label (a temporal window past the span counts nothing; an event bound past it makes the trajectory undeterminable) |
+| `VALUE_BINS`       | a value-constrained predicate whose bounds are not bin edges                                                                             | the bins partly overlapping the constraint count as satisfying it: a weakening, one-sided                                                                                     |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                  | the predicate is an independent process distributed as a uniformly drawn vocabulary code, realized by splicing another sample's events of a drawn code                        |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary, decoded as never occurring (`unmatched="keep"`)                                                      | the event never happens                                                                                                                                                       |
+
+These are a **set**, not a ladder: a task may need any combination. Death needs nothing. A generated
+trajectory that ends at death is exactly what the task would see on the real record, so precursors, and the
+three death questions (a code within a window, given survival through it, given death inside it), are
+exact. That is the contrast with MOTOR, whose per-code laws never determine them, and the agreement with
+a conditional EveryQuery model, whose answers also account for the joint law.
+
+## The world, and the projection
+
+The property test's world is richer than the model's output can be: marked point processes with
+piecewise-constant rates per code (codes re-occur), coupled by a per-trajectory Gamma frailty, a valued
+code whose events carry a numeric value, out-of-vocabulary codes that are independent copies of a uniformly
+drawn vocabulary code's law, and, in *terminal* worlds, a `DEATH` code whose hazard rises after precursor
+codes and after which the stream ends.
+
+The model's output is *projected* from the world's streams the way a perfect MEDS-EIC-AR would emit them:
+out-of-vocabulary codes are hidden, the valued code's events are emitted as the value-bin code they fall in
+(with the bin's midpoint as the numeric value, as the model's tokenization does), the stream is cut at the
+generated span, and a stream that died ends at its death event. The truth is the task's literal reading of
+the world's full stream, values and all.
+
+## What the tests check
+
+- **Classifier agrees with construction.** The task language knows what it built (out-of-vocabulary codes
+    used, value bounds on or off the bin edges, event-bounded windows), and `required_assumptions` on the
+    rendered ACES configuration must say the same.
+- **In-vocabulary tasks are exact per trajectory**, in worlds with dependent codes, precursors, death as a
+    label or bound, the three death questions, and aligned value constraints: the counts of valid,
+    determinable, and positive trajectories match the literal reading exactly.
+- **Out-of-vocabulary tasks match in expectation** in worlds where the out-of-vocabulary process really is
+    an independent uniform copy, within sampling error.
+- **Each assumption is needed**, deterministically: a generated span shorter than a temporal window biases
+    the label negative (`HORIZON`); a value bound inside a bin biases it positive, while a bound on the edge is
+    exact (`VALUE_BINS`); an out-of-vocabulary code that is a copy of an in-vocabulary code's *own* events, not
+    an independent one, is decoded wrongly (`MARGINAL_MIXTURE`).
+- **Precursors do not matter.** The MOTOR counterexample world (a code that quadruples the death hazard)
+    is exact here.
+
+## A gap the world found
+
+The marginal splice takes the stand-in code's events from a donor sample and does not cut them at the
+recipient's own death. On a real record nothing is observable after death, so a stand-in bound that falls
+past it ("`C0` or death before the first `X0`") resolves on events the record would never show, and the
+decoded probability is wrong even in a world where the out-of-vocabulary process is an honest independent
+copy. `test_marginal_splice_is_cut_at_death` pins it as an expected failure; the mixture families run on
+non-terminal worlds until the splice is cut at the recipient's terminal event.
+
+## Not covered
+
+The model's own end-of-record token, and events the model may timestamp before the prediction time, are
+runner-contract questions outside these tests; the projection assumes a trajectory that stops at death and
+starts after the prediction time, as the README's trajectory contract states.
