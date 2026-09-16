@@ -1,9 +1,15 @@
-# Decode model inference outputs into MEDS-style predictions over the index.
-inference_output_fp: ??? # The model's raw inference output.
-index_fp: null # The index parquet generation ran over (single-task mode).
+# Decode sampled trajectories into MEDS-style predictions over the index.
+inference_output_fp: ??? # The bundle directory after generation (query.json + trajectories/).
+index_fp: null # The index parquet generation ran over; defaults to the bundle's own index.parquet.
 task: null # Multi-task mode: the task name (a subdirectory of the bundle's tasks/) to decode.
 output_fp: ??? # Parquet file to write predictions into.
-threshold: 0.5 # Scores at or above this value are predicted true.
+threshold: 0.5 # Probabilities at or above this value are predicted true.
+
+# Numerical options for evaluating the query.
+options:
+  seed: 0 # Seed of the marginal code draws.
+  marginal_draws: null # Code draws per sample for marginal predicates; null takes the query's own.
+  chunk_events: 1000000 # Replicates are labeled in chunks of about this many events (one ACES run each).
 
 hydra:
   run:

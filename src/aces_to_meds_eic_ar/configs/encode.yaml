@@ -1,4 +1,4 @@
-# Encode an ACES task over an index into the model's query format.
+# Encode ACES task(s) over an index into the model's generation bundle.
 task:
   criteria_fp: null # Path to the ACES task criteria YAML (single-task mode).
   predicates_fp: null # Optional path to a separate ACES predicates YAML.
@@ -7,19 +7,18 @@ index_fp: null # Parquet file of (subject_id, prediction_time[, boolean_value]) 
 # Multi-task mode: a YAML mapping task name -> {criteria_fp, predicates_fp?, index_fp}. One shared
 # generation pass covers the union of every task's rows.
 tasks_fp: null
-output_dir: ??? # Directory to write the encoded query into.
+output_dir: ??? # Directory to write the generation bundle into.
 
 # Encode options. Conditions are always KEPT (trajectories failing them are rejected at decode);
 # these tune the tokenization-forced reductions and the generation request.
 options:
   n_samples: 16 # Trajectories to sample per index row (advisory to the runner).
-  marginal_draws: 8 # Code substitutions per trajectory sample for marginal (OOV) predicates:
-  # labeling-time only, ~x K variance reduction on the code-draw component (raise freely when
-  # labeling time permits; trajectory sampling is the expensive step).
+  marginal_draws: 8 # Code draws per trajectory sample for marginal (OOV) predicates: labeling-time only.
   event_bound_budget_days: 30.0 # Days budgeted per event-bounded hop in the advisory horizon.
-  unmatched: marginal # OOV predicates: marginal (IID with vocab, MC-substituted) | keep | error.
+  unmatched: marginal # OOV predicates: marginal (IID with the vocabulary) | keep (never occurs) | error.
   quantized_values: true # Map value-constrained predicates onto quantized value-bin codes.
-  remove_post_label_windows: false # Drop post-label windows (shorter generation, no censor guard).
+  terminal_codes: null # Codes at which a trajectory ends; null takes the model's declaration (MEDS_DEATH).
+  generated_horizon_days: null # How far the runner generates, when known (names the horizon assumption).
 
 hydra:
   run:

@@ -1,0 +1,425 @@
+"""What a MEDS-EIC-AR model answers natively, and the assumptions that extend it.
+
+An autoregressive trajectory model samples futures given the history. A perfect model samples from the true
+conditional law of the future record, so labeling its samples with the task literally is exact for any
+future-only task *as far as a sample says what happened*: how codes depend on each other, when death comes
+and what precedes it, how often a code recurs, are all in the sample. Death needs nothing: a trajectory that
+ends at death is what the task would see on the real record. The assumptions are all about what a sample
+cannot say:
+
+- **Past the generated span** (:attr:`Assumption.HORIZON`): an event-bounded window or gap, a window to the
+  end of the record, or a temporal reach longer than the span the runner generates. A temporal window past
+  the span counts nothing; an event bound past it makes the trajectory undeterminable. Exact only if what was
+  not generated would not have changed the label.
+- **Value bins** (:attr:`Assumption.VALUE_BINS`): a value-constrained predicate whose bounds are not edges of
+  the vocabulary's value bins is resolved onto every bin overlapping the constraint, partly overlapping bins
+  included (or, without quantized values, onto the bare code): a one-sided weakening.
+- **Out-of-vocabulary predicates** (:attr:`Assumption.MARGINAL_MIXTURE`, :attr:`Assumption.NEVER_OCCURS`): a
+  predicate the model cannot emit is decoded as an independent process distributed as a uniformly drawn
+  vocabulary code, or as never occurring, per ``EncodeOptions.unmatched``.
+
+The assumptions form a set, not a ladder: :func:`required_assumptions` names the ones a task needs, the empty
+set means the task is natively expressible, and :func:`is_natively_expressible` compares against a level.
+Every future-only task is expressible under some subset (there is no approximation path: the labeler is ACES
+itself), so nothing here ever returns ``None``.
+"""
+
+from __future__ import annotations
+
+import copy
+from contextlib import redirect_stdout
+from dataclasses import dataclass
+from datetime import timedelta
+from enum import StrEnum
+from io import StringIO
+from typing import TYPE_CHECKING
+
+from aces.config import DerivedPredicateConfig, TaskExtractorConfig
+from aces.types import ANY_EVENT_COLUMN, TemporalWindowBounds, ToEventWindowBounds
+from aces_relaxations import normalize, predicate_expr, print_ACES, validate_future_only
+
+from .expression import MarginalDraw
+from .vocabulary import (
+    MARGINAL_CODE,
+    UnmatchedPolicy,
+    quantized_value_codes,
+    restrict_to_vocabulary,
+    vocabulary_matches,
+)
+
+if TYPE_CHECKING:
+    from aces_relaxations import NormalizedTaskConfig
+
+    from .model import ModelSpec
+
+
+class Assumption(StrEnum):
+    """What a task relies on beyond the model sampling the future truthfully.
+
+    Attributes:
+        HORIZON: The task can look past the generated span.
+        VALUE_BINS: A value constraint is resolved onto bins (or a bare code) that only partly satisfy it.
+        MARGINAL_MIXTURE: An out-of-vocabulary predicate is read as an independent uniform copy of a
+            vocabulary code's process.
+        NEVER_OCCURS: An out-of-vocabulary predicate is read as never occurring.
+
+    Examples:
+        >>> Assumption("horizon")
+        <Assumption.HORIZON: 'horizon'>
+    """
+
+    HORIZON = "horizon"
+    VALUE_BINS = "value_bins"
+    MARGINAL_MIXTURE = "marginal_mixture"
+    NEVER_OCCURS = "never_occurs"
+
+
+@dataclass
+class EncodeOptions:
+    """Options for the encode step.
+
+    Attributes:
+        n_samples: Trajectories to sample per index row (advisory to the runner).
+        marginal_draws: Code draws per trajectory sample for marginal (out-of-vocabulary) predicates. They
+            cost labeling time only, so they are far cheaper than extra trajectories for the same variance
+            (``Var = between / N + within / (N K)``).
+        event_bound_budget_days: Days budgeted per event-bounded hop when deriving the advisory generation
+            horizon.
+        unmatched: Out-of-vocabulary predicate policy: ``"marginal"`` (the predicate is an independent process
+            distributed as a uniformly drawn vocabulary code, realized at decode time from an independent
+            sample's events), ``"keep"`` (the predicate can never match a generated event), or ``"error"``.
+        quantized_values: Whether to resolve value-constrained predicates onto the vocabulary's quantized
+            value-bin codes (``HR//value_[100.0,120.0)``); otherwise the constraint is dropped.
+        terminal_codes: Codes at which a trajectory ends; ``None`` takes the model's declaration.
+        generated_horizon_days: How far the runner generates, when known: a purely temporal task whose reach
+            fits inside it needs nothing from the horizon. Without it, such a task is taken to be generated
+            far enough (the advisory horizon is exact for it).
+    """
+
+    n_samples: int = 16
+    marginal_draws: int = 8
+    event_bound_budget_days: float = 30.0
+    unmatched: UnmatchedPolicy = "marginal"
+    quantized_values: bool = True
+    terminal_codes: list[str] | None = None
+    generated_horizon_days: float | None = None
+
+
+@dataclass
+class Analysis:
+    """How the task reads for the model: the labeler configuration, the marginals, and the assumptions.
+
+    Attributes:
+        normalized: The normalized task, with predicates restricted to the model's vocabulary; what the
+            trajectories are labeled with.
+        label_windows: The label branch's windows, in order from the prediction time.
+        marginals: The out-of-vocabulary predicates decoded as marginals.
+        terminal_codes: Codes at which a trajectory ends.
+        assumptions: The assumptions the task needs.
+        notes: What the reading changed, and why, in order.
+        horizon_days: The advisory generation horizon (``None`` when a window reaches the record's end).
+        needed_days: The exact temporal reach of the task (``inf`` with an event bound, ``None`` at the
+            record's end).
+    """
+
+    normalized: NormalizedTaskConfig
+    label_windows: tuple[str, ...]
+    marginals: tuple[MarginalDraw, ...]
+    terminal_codes: tuple[str, ...]
+    assumptions: frozenset[Assumption]
+    notes: tuple[str, ...]
+    horizon_days: float | None
+    needed_days: float | None
+
+    @property
+    def task_tree(self) -> str:
+        """The normalized task rendered as a tree."""
+        strio = StringIO()
+        with redirect_stdout(strio):
+            print_ACES(self.normalized)
+        return strio.getvalue()
+
+
+def referenced_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
+    """The plain predicates a configuration's windows actually use: criteria, labels, and bounding events.
+
+    The trigger is not among them: after the task is re-rooted at the prediction time it only selects the
+    cohort, which the index already did (the normalized form's trigger is the synthetic index event).
+
+    Examples:
+        >>> from aces_relaxations import normalize
+        >>> sorted(referenced_predicates(normalize(sample_ACES_cfg)))
+        ['death', 'icu_admission', 'icu_discharge']
+    """
+    names: set[str] = set()
+    for window in task_cfg.windows.values():
+        names.update(window.has)
+        if window.label:
+            names.add(window.label)
+    for node in task_cfg.window_nodes.values():
+        bound = getattr(node, "endpoint_expr", None)
+        if isinstance(bound, ToEventWindowBounds) and not bound.end_event.lstrip("-").startswith("_RECORD"):
+            names.add(bound.end_event.lstrip("-"))
+    plain: set[str] = set()
+    for name in names:
+        if name == ANY_EVENT_COLUMN:
+            continue
+        if isinstance(task_cfg.predicates[name], DerivedPredicateConfig):
+            plain.update(predicate_expr(task_cfg, name).leaves)
+        else:
+            plain.add(name)
+    return plain - {task_cfg.trigger.predicate}
+
+
+def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_days: float) -> float | None:
+    """How much future time can matter to any window of a (re-rooted) configuration, in days.
+
+    Walks every root-to-leaf path of the window tree summing temporal offsets; an event-bounded hop
+    contributes ``event_bound_budget_days`` (a budget, not a bound: pass ``inf`` for the exact reach), and a
+    record-end hop makes the horizon unbounded (``None``).
+
+    Examples:
+        >>> from aces_relaxations import normalize
+        >>> generation_horizon_days(normalize(sample_ACES_cfg), 30.0)
+        31.0
+        >>> generation_horizon_days(normalize(sample_ACES_cfg), float("inf"))
+        inf
+    """
+    root = task_cfg.window_tree
+
+    def walk(node) -> float | None:
+        best = 0.0
+        for child in node.children:
+            bound = getattr(child, "endpoint_expr", None)
+            if isinstance(bound, TemporalWindowBounds):
+                # a look-back hop reaches no further into the future than its anchor
+                step = max(bound.window_size / timedelta(days=1), 0.0)
+            elif bound is None:
+                step = 0.0
+            elif getattr(bound, "end_event", "").lstrip("-").startswith("_RECORD"):
+                return None
+            else:
+                step = event_bound_budget_days
+            sub = walk(child)
+            if sub is None:
+                return None
+            best = max(best, step + sub)
+        return best
+
+    return walk(root)
+
+
+def analyze(
+    task_cfg: TaskExtractorConfig, model: ModelSpec, options: EncodeOptions | None = None
+) -> Analysis:
+    """Reads a future-only task for the model: restricts, normalizes, and names the assumptions.
+
+    Args:
+        task_cfg: The ACES task configuration. It is not modified.
+        model: The model, whose vocabulary (when declared) restricts the predicates.
+        options: Encode options.
+
+    Returns:
+        The analysis.
+
+    Raises:
+        ValueError: If the task is not guaranteeably future-only, or ``unmatched="error"`` and a predicate
+            matches no vocabulary code.
+
+    Examples:
+        >>> analysis = analyze(sample_ACES_cfg, sample_model)
+        >>> sorted(map(str, analysis.assumptions)), analysis.horizon_days, analysis.needed_days
+        (['horizon'], 31.0, inf)
+        >>> print(analysis.task_tree)
+        trigger; **Prediction Time**
+        ├── (+1 day, 0:00:00) gap.end
+        │   └── (next discharge_or_death) target.end; **Label: Presence of death**
+        ├── (+1 day, 0:00:00) gap_criteria.end (no discharge_or_death, icu_admission)
+        └── (+1 day, 0:00:00) target_bounding_event__gap.end
+            └── (next discharge_or_death) target_bounding_event.end (at least 1 discharge_or_death)
+        <BLANKLINE>
+        >>> for note in analysis.notes: print(f"- {note}")
+        - conditions are KEPT: trajectories failing a criterion are rejected at decode time rather than the
+          criterion being dropped
+        - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
+    """
+    options = options or EncodeOptions()
+    validate_future_only(task_cfg)
+    cfg = copy.deepcopy(task_cfg)
+    notes: list[str] = [
+        "conditions are KEPT: trajectories failing a criterion are rejected at decode time rather than the "
+        "criterion being dropped"
+    ]
+    assumptions: set[Assumption] = set()
+    unmatched = Assumption.MARGINAL_MIXTURE if options.unmatched == "marginal" else Assumption.NEVER_OCCURS
+
+    vocabulary = None if model.vocabulary is None else sorted(model.vocabulary)
+    matches: dict[str, list[str]] = {}
+    if vocabulary is not None:
+        matches = vocabulary_matches(cfg, vocabulary)
+        cfg = restrict_to_vocabulary(
+            cfg, vocabulary, unmatched=options.unmatched, quantized_values=options.quantized_values
+        )
+    normalized = normalize(cfg, allow_end_rooted=True)
+    referenced = sorted(referenced_predicates(normalized))
+
+    marginals: list[MarginalDraw] = []
+    for name in referenced:
+        original = task_cfg.plain_predicates.get(name)
+        if original is None or vocabulary is None:
+            continue
+        valued = original.value_min is not None or original.value_max is not None
+        resolved: set[str] = set(matches.get(name, []))
+        if valued and options.quantized_values:
+            resolved = set(quantized_value_codes(original, vocabulary, partial="include"))
+            exclude = set(quantized_value_codes(original, vocabulary, partial="exclude"))
+            if resolved and resolved != exclude:
+                assumptions.add(Assumption.VALUE_BINS)
+                notes.append(
+                    f"value quantization: predicate '{name}' resolved onto quantized value-bin codes; bins "
+                    "partly overlapping the constraint are included (a weakening)"
+                )
+            elif resolved:
+                notes.append(f"value quantization: predicate '{name}' resolved exactly onto value-bin codes")
+        elif valued and resolved:
+            assumptions.add(Assumption.VALUE_BINS)
+            notes.append(
+                f"value constraint of predicate '{name}' dropped: every '{original.code}' event counts (a "
+                "weakening)"
+            )
+        if resolved:
+            continue
+        assumptions.add(unmatched)
+        if normalized.plain_predicates[name].code == MARGINAL_CODE:
+            marginals.append(MarginalDraw(name, tuple(vocabulary)))
+            notes.append(
+                f"vocabulary: predicate '{name}' matches no emittable code; assumed IID with the vocabulary: "
+                "each trajectory sample is labeled with the events of an independently drawn in-vocabulary "
+                "code, taken from an independent sample of the same row and cut at the sample's own death, "
+                "standing in for it (marginalized by Monte Carlo)"
+            )
+        else:
+            notes.append(
+                f"vocabulary: predicate '{name}' matches no emittable code; on generated trajectories it can "
+                "never occur (labels behave as if the event never happens)"
+            )
+    for marginal in marginals:
+        normalized.plain_predicates[marginal.predicate].code = marginal.sentinel
+
+    horizon = generation_horizon_days(normalized, options.event_bound_budget_days)
+    needed = generation_horizon_days(normalized, float("inf"))
+    generated = options.generated_horizon_days
+    if needed is None:
+        notes.append(
+            "a window reaches the end of the record: the generation horizon is unbounded (the runner's own "
+            "budget applies); trajectories ending early yield undeterminable labels"
+        )
+        assumptions.add(Assumption.HORIZON)
+    elif needed == float("inf"):
+        notes.append(
+            f"event-bounded hop(s) budgeted at {options.event_bound_budget_days} days each in the advisory "
+            "generation horizon"
+        )
+        assumptions.add(Assumption.HORIZON)
+    elif generated is not None and needed > generated:
+        notes.append(
+            f"the task reaches {needed:g} days past the prediction time but the runner generates "
+            f"{generated:g}: temporal windows past the generated span count nothing"
+        )
+        assumptions.add(Assumption.HORIZON)
+
+    terminal = tuple(
+        sorted(model.terminal_codes if options.terminal_codes is None else options.terminal_codes)
+    )
+    return Analysis(
+        normalized,
+        tuple(e.name for e in normalized.label_branch.edges),
+        tuple(marginals),
+        terminal,
+        frozenset(assumptions),
+        tuple(notes),
+        horizon,
+        needed,
+    )
+
+
+def required_assumptions(
+    task_cfg: TaskExtractorConfig,
+    model: ModelSpec,
+    options: EncodeOptions | None = None,
+    generated_horizon_days: float | None = None,
+) -> frozenset[Assumption]:
+    """Names the assumptions under which labeling a perfect model's samples answers the task.
+
+    Args:
+        task_cfg: The ACES task configuration. It is not modified.
+        model: The model, whose vocabulary (when declared) restricts the predicates.
+        options: Encode options (``unmatched``, ``quantized_values``, the event-bound budget).
+        generated_horizon_days: How far the runner generates, when known; overrides the option.
+
+    Returns:
+        The set of :class:`Assumption` the task needs; empty when it is natively expressible.
+
+    Examples:
+        The sample task ends at the next ICU discharge or death: an event-bounded window, so the generated
+        span has to reach it. Everything else is in the vocabulary.
+
+        >>> sorted(map(str, required_assumptions(sample_ACES_cfg, sample_model)))
+        ['horizon']
+
+        A fixed-duration window over vocabulary codes needs nothing; a value constraint on a bin edge is
+        exact, one inside a bin is a weakening; a predicate outside the vocabulary is a mixture (or never
+        occurs, per the options):
+
+        >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
+        >>> def task(label_pred, horizon="start + 30d"):
+        ...     return TaskExtractorConfig(
+        ...         predicates={"admission": PlainPredicateConfig("ICU_ADMISSION"), "label": label_pred},
+        ...         trigger=EventConfig("admission"),
+        ...         windows={
+        ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...             "target": WindowConfig("input.end", horizon, False, True, label="label"),
+        ...         },
+        ...     )
+        >>> required_assumptions(task(PlainPredicateConfig("MEDS_DEATH")), sample_model)
+        frozenset()
+        >>> required_assumptions(task(PlainPredicateConfig("HR", value_min=100)), sample_model)
+        frozenset()
+        >>> inside = task(PlainPredicateConfig("HR", value_min=110))
+        >>> sorted(map(str, required_assumptions(inside, sample_model)))
+        ['value_bins']
+        >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model)))
+        ['marginal_mixture']
+        >>> keep = EncodeOptions(unmatched="keep")
+        >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model, keep)))
+        ['never_occurs']
+
+        A temporal reach longer than the generated span needs the horizon; one that fits does not:
+
+        >>> cfg = task(PlainPredicateConfig("MEDS_DEATH"))
+        >>> sorted(map(str, required_assumptions(cfg, sample_model, generated_horizon_days=20.0)))
+        ['horizon']
+        >>> required_assumptions(cfg, sample_model, generated_horizon_days=30.0)
+        frozenset()
+    """
+    options = copy.copy(options) if options is not None else EncodeOptions()
+    if generated_horizon_days is not None:
+        options.generated_horizon_days = generated_horizon_days
+    return analyze(task_cfg, model, options).assumptions
+
+
+def is_natively_expressible(
+    task_cfg: TaskExtractorConfig,
+    model: ModelSpec,
+    level: frozenset[Assumption] | set[Assumption] = frozenset(),
+    options: EncodeOptions | None = None,
+) -> bool:
+    """Whether the task is expressible for the model under (at most) the given assumptions.
+
+    Examples:
+        >>> is_natively_expressible(sample_ACES_cfg, sample_model)
+        False
+        >>> is_natively_expressible(sample_ACES_cfg, sample_model, {Assumption.HORIZON})
+        True
+    """
+    return required_assumptions(task_cfg, model, options) <= frozenset(level)
