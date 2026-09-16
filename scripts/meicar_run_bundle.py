@@ -11,7 +11,8 @@ trained model directory (``best_model.ckpt`` + ``config.yaml``). The script:
 
 Usage:
   python meicar_run_bundle.py --bundle BUNDLE --model-dir MODEL_DIR --meicar-cmd CMD \
-      [--splits held_out,...] [--n-samples N] [--max-new-tokens M] [hydra overrides ...]
+      --tensorized-cohort-dir COHORT [--splits held_out,...] [--n-samples N] [--max-new-tokens M] \
+      [hydra overrides ...]
 """
 
 import argparse
@@ -46,6 +47,11 @@ def main() -> None:
     ap.add_argument("--bundle", required=True)
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--meicar-cmd", required=True, help="path to MEICAR_generate_trajectories")
+    ap.add_argument(
+        "--tensorized-cohort-dir",
+        required=True,
+        help="the tensorized cohort the model was trained on (datamodule.config.tensorized_cohort_dir)",
+    )
     ap.add_argument("--splits", default="held_out", help="comma list; rows are routed to their split")
     ap.add_argument(
         "--meds-data-dir",
@@ -114,6 +120,7 @@ def main() -> None:
             *flag_extras,
             f"model_initialization_dir={args.model_dir}",
             f"output_dir={out_dir}",
+            f"datamodule.config.tensorized_cohort_dir={args.tensorized_cohort_dir}",
             f"datamodule.config.task_labels_dir={labels_dir}",
             f"inference.N_trajectories_per_task_sample={n_samples}",
             f"inference.generate_for_splits=[{split_list}]",

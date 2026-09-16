@@ -9,13 +9,14 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg?labelColor=gray)](LICENSE)
 
 Convert future-only [ACES](https://eventstreamaces.readthedocs.io/) task configurations into
-[MEDS-EIC-AR](https://github.com/mmcdermott/MEDS_EIC_AR) zero-shot generation queries, and decode
-MEDS-EIC-AR inference outputs into MEDS-style predictions.
+[MEDS-EIC-AR](https://github.com/mmcdermott/MEDS_EIC_AR) zero-shot generation queries, and decode the
+sampled trajectories into MEDS-style predictions.
 
-This is one of a family of ACES-to-model converters (`aces-to-meds-eic-ar`, `aces-to-motor`, `aces-to-ethos`,
-`aces-to-meds-eic-ar`) that share the same input API and rely on
+This is one of a family of ACES-to-model converters (`aces-to-motor`, `aces-to-eq`, `aces-to-meds-eic-ar`)
+that share the same three-step interface and rely on
 [`aces-relaxations`](https://github.com/McDermottHealthAI/aces-relaxations) to bring an arbitrary
-future-only ACES task into each model's reduced query language.
+future-only ACES task into each model's reduced query language. [`docs/design.md`](docs/design.md) states
+the shape they share and where this one differs.
 
 ## Quick start
 
@@ -37,70 +38,111 @@ uv run pytest -v
 See [`CONTRIBUTORS.md`](CONTRIBUTORS.md) for the full development guide (build system, testing
 conventions, code style, PR workflow).
 
-## The three-step workflow
+## The three steps
 
 ```text
-encode (this package)  ->  trajectory generation (the model's environment)  ->  decode (this package)
+encode: ACES task -> evaluable query                 (this package)
+infer:  query + index -> generation bundle           (this package writes it; the model's environment samples)
+decode: query + sampled trajectories -> P(label)     (this package)
 ```
-
-### 1. `encode`: task(s) + model + index → generation bundle
 
 ```python
 from aces.config import TaskExtractorConfig
 import polars as pl
-from aces_to_meds_eic_ar import ModelSpec, encode
+from aces_to_meds_eic_ar import BundleOracle, ModelSpec, decode, decode_bundle, encode, infer
 
-task_cfg = TaskExtractorConfig.load("task.yaml")
-model = ModelSpec.from_dir("/path/to/trained/model")
-index_df = pl.read_parquet("index.parquet")
-# columns: subject_id, prediction_time[, boolean_value]
+task_cfg = TaskExtractorConfig.load("task.yaml", "predicates.yaml")
+model = ModelSpec.from_dir("/path/to/trained/model")  # metadata.json: vocabulary, terminal codes, command
+index_df = pl.read_parquet("index.parquet")  # subject_id, prediction_time[, boolean_value]
 
-encoded = encode(task_cfg, model, index_df, criteria_fp="task.yaml")
-encoded.write("/path/to/bundle")
+encoded = encode(task_cfg, model)  # the evaluable query, the assumptions it needs, and every note
+print(encoded.describe())  # what is being computed, in words
+print(encoded.query)  # the formula
+print(encoded.assumptions)  # the set of assumptions under which the formula is the task's answer
+
+infer(encoded, index_df).write("bundle/")  # index.parquet, request.json, query.json, report, command
+# ... sample trajectories for bundle/ (bundle/inference_command.sh); they land in bundle/trajectories/ ...
+predictions = decode_bundle(
+    "bundle/", threshold=0.5
+)  # the index + counts + predicted_boolean_{probability,value}
+
+# or, in memory:
+probabilities = decode(encoded, BundleOracle.of_bundle("bundle/"))
 ```
 
-Because an autoregressive model answers by *sampling futures and labeling them*, almost nothing of
-the task is given up: **conditions are kept** — trajectories violating an inclusion/exclusion
-criterion are rejected at decode time — and the window structure is evaluated literally on each
-sampled trajectory. The only reductions are the ones tokenization forces:
+### 1. `encode`: what a trajectory model answers, and under which assumptions
+
+MEDS-EIC-AR samples future MEDS events from a subject's history. Because it answers by *sampling futures
+and labeling them*, almost nothing of the task is given up: the evaluable query is the task's own normalized
+form (via `aces-relaxations`), every criterion kept (a sampled future that fails one is rejected, not the
+criterion), with the model's vocabulary applied to the predicates. Its value is an expectation the decoder
+computes over sampled futures `tau`:
+
+```text
+P = E[ 1{label(tau)} | scored(tau) ]
+```
+
+where `label` is ACES's reading of the task on the trajectory and `scored` means the label window resolves
+and every criterion holds. `encode` names the **assumptions** under which that expectation is the task's
+answer, as a set (empty when the task is natively expressible):
+
+| `Assumption`       | When                                                                                    | What is assumed                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| *(empty)*          | in-vocabulary predicates, value bounds on bin edges, resolves within the generated span | nothing: each trajectory's label is the literal one                                                                               |
+| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span  | what was not generated would not have changed the label                                                                           |
+| `VALUE_BINS`       | a value constraint not on a bin edge                                                    | partly overlapping bins count as satisfying it (a one-sided weakening)                                                            |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`, the default)                | it is a uniformly drawn vocabulary code's process on an independent future of the same row, observed until the trajectory's death |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                 | it never happens                                                                                                                  |
+
+Death needs nothing: a trajectory that ends at death is what the task would see on the real record, so the
+three death questions that MOTOR's output cannot determine (a code within a window, given survival through
+it, given death inside it) are exact here. There is no approximation path: the labeler is ACES itself, so
+every future-only task is expressible under some subset of the assumptions. `required_assumptions(cfg, model)` and `is_natively_expressible(cfg, model, level)` expose the classification without encoding;
+[`docs/native_expressibility.md`](docs/native_expressibility.md) lays out the design.
+
+The reductions tokenization forces, each recorded in `encoded.notes` and the bundle's
+`relaxation_report.md`:
 
 - predicates are rewritten into the codes the model can emit (`restrict_to_vocabulary`), with
-    value-constrained predicates mapped onto quantized value-bin codes
-    (`HR//value_[100.0,120.0)`-style, via `aces-relaxations`' `quantized_value_codes`);
-- a predicate matching no emittable code is, by default, assumed **IID with the vocabulary** (the
-    same marginal assumption the MOTOR converter uses): an *independent* process distributed as a
-    uniformly drawn vocabulary code. At decode time each trajectory sample is labeled under
-    `marginal_draws` independent code draws; for each draw, the drawn code's events are taken from an
-    **independent sample of the same row** (another trajectory file), relabeled with a sentinel code and
-    spliced into the sample being labeled, and the predicate is pointed at that sentinel. Taking the
-    events from another sample is what makes the predicate independent of the sample's own events;
-    substituting the sample's own events of the drawn code would tie the predicate to that code's
-    occurrences ("`C` before the first `X`" would be certain whenever `X` drew `C`), which the property
-    test in `tests/test_trajectory_alignment.py` catches. Only predicates the windows use (criteria,
-    labels, bounding events) count as marginal; an out-of-vocabulary trigger plays no part after the
-    prediction time and turns on no draws. Because trajectory sampling dominates cost, extra code
-    draws are near-free variance reduction: `Var = between/N + within/(N*K)`, and for marginal
-    predicates over heterogeneous vocabularies the within (code-draw) term dominates — measured at
-    99.9% for a 1,000-code log-spread vocabulary, where K=32 draws cut variance x32.8 (the equivalent
-    of x33 more trajectories, paid in CPU labeling only; returns diminish once K approaches
-    within/between). `unmatched: keep` retains the older never-occurs reading, and `error` refuses;
-- the task is pruned to the future of the prediction time (`strip_to_future_windows`: *every*
-    window after it is kept, including criteria on branches off the label's path, since a sampled
-    future can fail them), and an *advisory generation horizon* is derived from the window structure
-    (temporal extents summed; event-bounded hops budgeted; record-end windows unbounded).
+    value-constrained predicates mapped onto quantized value-bin codes (`HR//value_[100.0,120.0)`-style,
+    `quantized_value_codes`);
+- a predicate matching no emittable code is, by default, decoded as a **marginal**: at decode time each
+    trajectory sample is labeled under `marginal_draws` independent code draws; for each draw, the drawn
+    code's events are taken from an **independent sample of the same row** (another trajectory file), cut at
+    the sample's own first terminal event (death), relabeled with a sentinel code and spliced into the sample
+    being labeled, and the predicate is pointed at that sentinel. Taking the events from another sample is
+    what makes the predicate independent of the sample's own events; cutting them at death is what keeps
+    them observable. Only predicates the windows use (criteria, labels, bounding events) count as marginal;
+    an out-of-vocabulary trigger plays no part after the prediction time. Because trajectory sampling
+    dominates cost, extra code draws are near-free variance reduction (`Var = between/N + within/(N K)`).
+    `unmatched: keep` retains the never-occurs reading, and `error` refuses;
+- an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
+    event-bounded hops budgeted; record-end windows unbounded).
 
-**Multi-task bundles** (`encode_tasks`, or the CLI's `tasks_fp=`) share ONE generation pass across
-many tasks over the same dataset: the bundle's `index.parquet` is the union of every task's unique
-`(subject_id, prediction_time)` rows and `request.json` the shared generation request (max horizon
-and n_samples); each task keeps its own sub-bundle under `tasks/<name>/` and labels the same shared
-trajectories with its own configuration.
+**Death is terminal by default.** A generated trajectory ends at death, so a model whose vocabulary contains
+`MEDS_DEATH` is read as treating it as terminal (the marginal splice is cut there). A model may declare other
+terminal codes, or none, in its `metadata.json` (`"terminal_codes": [...]`) or per encode
+(`EncodeOptions(terminal_codes=...)`).
 
-### 2. Trajectory generation: bundle → `trajectories/`
+### 2. `infer`: the bundle the runner consumes
+
+`infer(encoded, index_df).write(dir)` (or `infer_tasks({...}, {...})` for several tasks sharing one
+generation pass) writes:
+
+| File                   | Contents                                                                                             |
+| ---------------------- | ---------------------------------------------------------------------------------------------------- |
+| `index.parquet`        | The validated index rows (the union of every task's, for a shared request).                          |
+| `request.json`         | `n_samples` per row, the advisory `horizon_days`, the terminal codes, the task names, the row count. |
+| `query.json`           | The evaluable query: the labeler configuration, the marginals, the formula, assumptions, and notes.  |
+| `relaxation_report.md` | The human-readable record of the encoding.                                                           |
+| `task_tree.txt`        | The labeler configuration rendered as a tree.                                                        |
+| `inference_command.sh` | The model's `inference_command_template`, rendered (when its metadata has one).                      |
+| `tasks/<name>/...`     | For a shared request: each task's own index, query, report, and tree.                                |
 
 Generation is owned by the model's environment. Any runner satisfying the contract works: read
 `index.parquet` (+ `request.json`), sample `n_samples` futures per row, and fill the bundle's
-`trajectories/` directory with one parquet per trajectory index (`0.parquet`, `1.parquet`, ...),
-each holding every row's sampled future as MEDS-like events:
+`trajectories/` directory with one parquet per trajectory index (`0.parquet`, `1.parquet`, ...; split
+subdirectories are allowed), each holding every row's sampled future as MEDS-like events:
 
 | column            | meaning                                        |
 | ----------------- | ---------------------------------------------- |
@@ -110,92 +152,74 @@ each holding every row's sampled future as MEDS-like events:
 | `code`            | Emitted code (value-quantized codes included). |
 | `numeric_value`   | Optional numeric value.                        |
 
-The runner also records `inference_stats.json` — `gpu_seconds` (wall time of the generation process
-times the GPUs it occupied: a parallelism-invariant cost), `n_rows_scored`, and derived per-row
-figures. [`scripts/meicar_run_bundle.py`](scripts/meicar_run_bundle.py) is a reference runner
-driving [`MEDS_EIC_AR`](https://github.com/mmcdermott/MEDS_EIC_AR)'s `MEICAR_generate_trajectories`.
-
-### 3. `decode`: bundle (with trajectories) → predictions
-
-```python
-from aces_to_meds_eic_ar import decode
-
-predictions = decode("/path/to/bundle", index_df, threshold=0.5)
-```
-
-Each trajectory is labeled with the re-derived relaxed configuration via
-[`MEDS_trajectory_evaluation`](https://github.com/mmcdermott/MEDS_trajectory_evaluation)'s
-`label_trajectories` (each call on a fresh deep copy — ACES accumulates window offsets across
-queries, see MEDS_trajectory_evaluation#45). Per row:
-
-```text
-P = positives / (valid AND determinable trajectories)
-```
-
-- *valid*: the trajectory satisfies every kept criterion (and realizes every window);
-- *determinable*: the label window resolves within the generated span (an event-bounded window whose
-    bounding event never appears is undeterminable);
-- a row whose every trajectory is rejected **abstains** — null probability and predicted value,
-    flagged by the per-row counts (`n_trajectories`, `n_valid`, `n_determinable`, `n_positive`)
-    carried in the output.
+A row absent from a trajectory file simply has one sample fewer; a row absent from every file cannot be
+decoded. The runner may also record `inference_stats.json` (`gpu_seconds`: wall time of the generation
+process times the GPUs it occupied, a parallelism-invariant cost; `n_rows_scored`), from which `task_costs`
+attributes a fair *standalone* cost to each task of a shared bundle.
+[`scripts/meicar_run_bundle.py`](scripts/meicar_run_bundle.py) is a reference runner driving
+[`MEDS_EIC_AR`](https://github.com/mmcdermott/MEDS_EIC_AR)'s `MEICAR_generate_trajectories`.
 
 > [!IMPORTANT]
 > For TEMPORAL label windows, ACES resolves the window on however much future exists — a trajectory
 > shorter than the horizon counts zero occurrences rather than abstaining, biasing labels negative.
-> Generation must cover the bundle's advisory `horizon_days` (pinned by a regression test).
+> Generation should cover the bundle's advisory `horizon_days` (pinned by a regression test).
 
-**Cost attribution** (`task_costs`): the shared run's actual GPU-hours are reported once; each task
-additionally gets a *standalone* cost — `gpu_seconds_per_row x its own row count` — the fair "if you
-had run only this task" figure.
+### 3. `decode`: the query, evaluated
+
+The decode step is the evaluation of the query against an `Oracle` of sampled futures
+(`aces_to_meds_eic_ar.expression.evaluate`): `BundleOracle` over a bundle's `trajectories/`, or `FrameOracle`
+over frames in memory. Trajectories are labeled with the task's normalized form through
+`aces_relaxations.extract_at` (the synthetic index event switched on at each trajectory's prediction time),
+every replicate of a row (samples, marginal draws) re-keyed to a distinct pseudo subject so that ACES runs
+once per chunk rather than once per trajectory. Per row:
+
+```text
+P = n_positive / n_valid
+```
+
+- `n_trajectories`: the replicates labeled;
+- `n_determinable`: those whose label window resolved (an event-bounded window whose bounding event never
+    appears is undeterminable);
+- `n_valid`: those that were determinable and satisfied every criterion (the scored ones);
+- `n_positive`: the scored ones labeled positive;
+- a row none of whose replicates could be scored **abstains** — null probability and predicted value, the
+    counts saying why.
+
+`decode_bundle` returns the index with the four counts and `predicted_boolean_probability` /
+`predicted_boolean_value` appended; `decode` returns the probabilities as an array aligned with the oracle's
+rows.
 
 ### CLIs
 
 ```bash
-ACES_to_MEDS_EIC_AR_encode tasks_fp=tasks.yaml model_dir=/path/to/model output_dir=/path/to/bundle
-# ...run the model's trajectory generator on the bundle...
-ACES_to_MEDS_EIC_AR_decode inference_output_fp=/path/to/bundle task=my_task \
-	output_fp=predictions.parquet
+ACES_to_MEDS_EIC_AR_encode task.criteria_fp=task.yaml model_dir=/path/to/model index_fp=index.parquet \
+	output_dir=/path/to/bundle
+# ...run the model's trajectory generator on the bundle (bundle/inference_command.sh)...
+ACES_to_MEDS_EIC_AR_decode inference_output_fp=/path/to/bundle output_fp=predictions.parquet
 ```
 
-Single-task mode uses `task.criteria_fp=` + `index_fp=` instead of `tasks_fp=`.
+Multi-task mode uses `tasks_fp=tasks.yaml` (a mapping task name -> `{criteria_fp, predicates_fp?, index_fp}`)
+for the encode and `task=my_task` for the decode; see `configs/encode.yaml` and `configs/decode.yaml` for
+every option.
 
-## Correctness
+## How this is tested
 
-`tests/test_decode_correctness.py` samples trajectories from known Poisson processes, so every
-decoded quantity has an analytic value: the label probability, the condition-rejection rate, and —
-via memorylessness — conditional label probabilities. The suite pins, among others, that a
-label-coupled condition (a gap forbidding the label code — the case conditional-independence
-relaxations get provably wrong) is honored natively with the exact analytic acceptance rate.
-
-`tests/test_trajectory_alignment.py` is a hypothesis property test: random tasks (gaps, event-bounded
-windows, count criteria, out-of-vocabulary predicates) rendered as over-complicated ACES
-configurations, decoded over sampled streams from a world of *dependent* marked point processes, and
-compared with an independent literal evaluation of the task on the same streams — exactly, per
-trajectory, for in-vocabulary tasks.
-
-## What a perfect model determines: native expressibility
-
-An autoregressive model answers by sampling futures and labeling them. A perfect model samples from the
-true conditional law of the future record, so labeling its samples literally is exact for any task *as far
-as a sample says what happened*: dependence between codes, death and what precedes it, and re-occurrences
-are all in the sample. The converter's assumptions are about what a sample cannot say, and
-`required_assumptions(cfg, model, options, generated_horizon_days)` names them as a set:
-
-| `Assumption`       | When                                                                                    | What is assumed                                                               |
-| ------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| *(empty)*          | in-vocabulary predicates, value bounds on bin edges, resolves within the generated span | nothing: each trajectory's label is the literal one                           |
-| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span  | what was not generated would not have changed the label                       |
-| `VALUE_BINS`       | a value constraint not on a bin edge                                                    | partly overlapping bins count as satisfying it (a one-sided weakening)        |
-| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`)                             | it is an independent process distributed as a uniformly drawn vocabulary code |
-| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                 | it never happens                                                              |
-
-Death needs nothing: a trajectory that ends at death is what the task would see on the real record, so the
-three death questions that MOTOR's output cannot determine (a code within a window, given survival through
-it, given death inside it) are exact here. [`docs/native_expressibility.md`](docs/native_expressibility.md)
-lays out the design; `tests/test_trajectory_alignment.py` checks it on worlds richer than the model's
-output (dependent codes, precursors, a valued code, out-of-vocabulary copies), with the model's samples
-*projected* from the world's streams, and pins one gap the world found: the marginal splice is not cut at
-the recipient trajectory's death.
+- `tests/test_trajectory_alignment.py` is a hypothesis property test on worlds richer than the model's
+    output (dependent codes, death precursors, a valued code, out-of-vocabulary codes drawn from independent
+    futures): native tasks are rendered as over-complicated ACES configurations, the model's samples are
+    *projected* from the world's streams, and the decode must match the literal reading exactly per
+    trajectory for in-vocabulary tasks and in expectation for out-of-vocabulary ones, while
+    `required_assumptions` must name what the construction implies; deterministic counterexamples show each
+    assumption is needed.
+- `tests/test_aces_agreement_property.py` extracts random future-only configurations with ACES from
+    simulated MEDS data and decodes each row's own future as its one sample: the decode must score exactly
+    the rows ACES extracts and label them as ACES does.
+- `tests/test_decode_correctness.py` samples trajectories from known Poisson processes, so every decoded
+    quantity has an analytic value: the label probability, the condition-rejection rate, and (via
+    memorylessness) conditional label probabilities; it pins that a label-coupled condition (a gap forbidding
+    the label code, the case conditional-independence relaxations get provably wrong) is honored natively.
+- `tests/test_end_to_end_property.py` runs arbitrary configurations, synthetic models, and indexes end to
+    end through synthetic trajectories, and checks that non-future-only configurations are rejected.
 
 ## Repository management
 

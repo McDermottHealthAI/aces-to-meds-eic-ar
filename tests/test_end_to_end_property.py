@@ -1,0 +1,313 @@
+"""End-to-end property tests: every future-only task runs through the pipeline; every other task is rejected.
+
+For any ACES configuration that is guaranteeably future-only, any synthetic MEDS-EIC-AR model (a random
+vocabulary, or none, with or without a terminal code), and any index, ``encode -> infer -> (synthetic
+generation) -> decode`` must run and produce exactly one row per index row, in the index's order, with the
+trajectory counts and a probability in ``[0, 1]`` (or an abstention when nothing could be scored), without
+inventing or dropping rows. The query must survive its ``query.json`` round trip. A configuration that is not
+future-only must be rejected by ``encode`` with a ``ValueError``, and no configuration ACES accepts may crash
+the encoder with anything else.
+
+The configurations are drawn without regard to what is natively expressible: criteria with counts,
+conjunctions, look-backs, record-end windows, out-of-vocabulary and regex predicates, value constraints, and
+any-event criteria all appear.
+"""
+
+import os
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+from aces.config import (
+    DerivedPredicateConfig,
+    EventConfig,
+    PlainPredicateConfig,
+    TaskExtractorConfig,
+    WindowConfig,
+)
+from aces_relaxations import is_future_only
+from aces_relaxations.tree import endpoint_node, prediction_time_node
+from hypothesis import HealthCheck, assume, event, given, settings
+from hypothesis import strategies as st
+
+from aces_to_meds_eic_ar import (
+    COUNT_COLUMNS,
+    DecodeOptions,
+    EncodeOptions,
+    ModelSpec,
+    Query,
+    decode_bundle,
+    encode,
+    infer,
+)
+
+CODES = ["A", "B", "C", "D", "MEDS_DEATH"]
+VALUE_BINS = ["HR//value_[-inf,60.0)", "HR//value_[60.0,100.0)", "HR//value_[100.0,inf)"]
+DERIVED = {"A_or_B": "or(A, B)", "A_and_C": "and(A, C)", "AB_and_C": "and(A_or_B, C)"}
+PREDICATES = [*CODES, *DERIVED, "any_ab", "oov", "high_hr"]
+CRITERIA_PREDICATES = [*PREDICATES, "_ANY_EVENT"]
+CONSTRAINTS = ["(None, 0)", "(1, None)", "(2, None)", "(None, 1)", "(1, 2)", "(0, None)"]
+EPOCH = datetime(2020, 1, 1)
+
+SETTINGS = settings(
+    max_examples=int(os.environ.get("E2E_TEST_EXAMPLES", "60")),
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
+)
+
+
+def predicates() -> dict[str, PlainPredicateConfig | DerivedPredicateConfig]:
+    """The predicates every configuration uses: codes, a regex, an out-of-vocabulary code, a valued code."""
+    out: dict[str, PlainPredicateConfig | DerivedPredicateConfig] = {
+        c: PlainPredicateConfig(c) for c in CODES
+    }
+    out.update({name: DerivedPredicateConfig(expr) for name, expr in DERIVED.items()})
+    out["any_ab"] = PlainPredicateConfig({"regex": "^[AB]$"})
+    out["oov"] = PlainPredicateConfig("NOT_IN_ANY_VOCABULARY")
+    out["high_hr"] = PlainPredicateConfig("HR", value_min=90)
+    return out
+
+
+def config(windows: dict[str, WindowConfig]) -> TaskExtractorConfig:
+    """A configuration over the shared predicates, triggered by ``A``; ones ACES rejects are discarded."""
+    try:
+        return TaskExtractorConfig(predicates=predicates(), trigger=EventConfig("A"), windows=windows)
+    except (ValueError, KeyError, TypeError):
+        assume(False)
+
+
+@st.composite
+def task_configs(draw: st.DrawFn) -> TaskExtractorConfig:
+    """A random future-only task: a temporal input window, then a random tree of future windows.
+
+    Adapted from aces-relaxations' own property-test strategy: forward temporal and event-bounded windows,
+    record-end windows, and fixed look-backs kept within the guaranteed elapsed time.
+    """
+    windows: dict[str, WindowConfig] = {}
+    input_has = {}
+    if draw(st.booleans()):
+        input_has[draw(st.sampled_from(PREDICATES))] = "(None, 0)"
+    windows["input"] = WindowConfig(
+        "trigger", f"start + {draw(st.integers(1, 3))}d", False, True, index_timestamp="end", has=input_has
+    )
+    slack: dict[str, int] = {"input.end": 0}
+    for i in range(draw(st.integers(1, 4))):
+        name = f"w{i}"
+        parent = draw(st.sampled_from(sorted(slack)))
+        has = {
+            p: draw(st.sampled_from(CONSTRAINTS)) for p in CRITERIA_PREDICATES if draw(st.integers(0, 4)) == 0
+        }
+        start_inclusive, end_inclusive = draw(st.booleans()), draw(st.booleans())
+        if slack[parent] > 0 and draw(st.integers(0, 3)) == 0:
+            back = draw(st.integers(1, slack[parent]))
+            windows[name] = WindowConfig(f"end - {back}d", parent, start_inclusive, end_inclusive, has=has)
+            slack[f"{name}.start"] = max(slack[parent] - back, 0)
+            continue
+        offset = draw(st.integers(1, 2)) if draw(st.integers(0, 4)) == 0 else 0
+        start = f"{parent} + {offset}d" if offset else parent
+        if draw(st.booleans()):
+            size = draw(st.integers(1, 7))
+            end = f"start + {size}d"
+            slack[f"{name}.end"] = slack[parent] + offset + size
+        elif draw(st.integers(0, 9)) == 0:
+            end = None
+        else:
+            end = f"start -> {draw(st.sampled_from(PREDICATES))}"
+            slack[f"{name}.end"] = 0
+        windows[name] = WindowConfig(start, end, start_inclusive, end_inclusive, has=has)
+    label_window = draw(st.sampled_from([n for n in windows if n != "input"]))
+    windows[label_window].label = draw(st.sampled_from(PREDICATES))
+    return config(windows)
+
+
+@st.composite
+def arbitrary_task_configs(draw: st.DrawFn) -> TaskExtractorConfig:
+    """A random ACES configuration with no structural restrictions beyond what ACES itself accepts."""
+    refs = ["trigger"]
+    windows: dict[str, WindowConfig] = {}
+    for i in range(draw(st.integers(1, 5))):
+        name = f"w{i}"
+        k, p = draw(st.integers(1, 7)), draw(st.sampled_from(PREDICATES))
+        ref = draw(st.sampled_from(refs))
+        external = draw(
+            st.sampled_from([ref, f"{ref} + {k}d", f"{ref} - {k}d", f"{ref} -> {p}", f"{ref} <- {p}"])
+        )
+        k2, p2 = draw(st.integers(1, 7)), draw(st.sampled_from(PREDICATES))
+        if draw(st.booleans()):
+            start = external
+            end = draw(st.sampled_from([None, f"start + {k2}d", f"start -> {p2}"]))
+        else:
+            start = draw(st.sampled_from([None, f"end - {k2}d", f"end <- {p2}"]))
+            end = external
+        has = {
+            q: draw(st.sampled_from(CONSTRAINTS)) for q in CRITERIA_PREDICATES if draw(st.integers(0, 4)) == 0
+        }
+        try:
+            windows[name] = WindowConfig(start, end, draw(st.booleans()), draw(st.booleans()), has=has)
+        except ValueError:
+            assume(False)
+        refs.extend([f"{name}.start", f"{name}.end"])
+    names = list(windows)
+    windows[draw(st.sampled_from(names))].index_timestamp = draw(st.sampled_from(["start", "end"]))
+    unlabeled = config(windows)
+    pt = prediction_time_node(unlabeled)
+    reachable = [n for n in names if pt in endpoint_node(unlabeled, n, "end").node_path[:-1]]
+    candidates = reachable if reachable and draw(st.booleans()) else names
+    windows[draw(st.sampled_from(candidates))].label = draw(st.sampled_from(PREDICATES))
+    return config(windows)
+
+
+@st.composite
+def models(draw: st.DrawFn) -> ModelSpec:
+    """A synthetic model: a random vocabulary (none, or codes and maybe value bins) and terminal codes."""
+    metadata = {}
+    if draw(st.integers(0, 5)):
+        vocabulary = draw(st.lists(st.sampled_from(CODES), min_size=1, max_size=len(CODES), unique=True))
+        if draw(st.booleans()):
+            vocabulary.extend(VALUE_BINS)
+        metadata["vocabulary"] = sorted(vocabulary)
+        terminal = draw(st.sampled_from([None, [], ["MEDS_DEATH"]]))
+        if terminal is not None:
+            metadata["terminal_codes"] = terminal
+    if draw(st.booleans()):
+        metadata["inference_command_template"] = "run {model_dir} {bundle_dir}"
+    return ModelSpec(Path("model"), metadata=metadata)
+
+
+@st.composite
+def options(draw: st.DrawFn) -> EncodeOptions:
+    """Encode options: the out-of-vocabulary policy, value quantization, a few samples and draws."""
+    return EncodeOptions(
+        n_samples=draw(st.integers(1, 3)),
+        marginal_draws=draw(st.integers(1, 2)),
+        unmatched=draw(st.sampled_from(["marginal", "keep"])),
+        quantized_values=draw(st.booleans()),
+        generated_horizon_days=draw(st.sampled_from([None, 5.0, 60.0])),
+    )
+
+
+@st.composite
+def indexes(draw: st.DrawFn) -> pl.DataFrame:
+    """One to four index rows, optionally labeled, in an arbitrary order; a subject may recur."""
+    n = draw(st.integers(1, 4))
+    subjects = draw(st.lists(st.integers(1, 3), min_size=n, max_size=n))
+    hours = draw(st.lists(st.integers(0, 24 * 365), min_size=n, max_size=n, unique=True))
+    frame = pl.DataFrame(
+        {"subject_id": subjects, "prediction_time": [EPOCH + timedelta(hours=h) for h in hours]}
+    )
+    if draw(st.booleans()):
+        frame = frame.with_columns(
+            pl.Series("boolean_value", draw(st.lists(st.booleans(), min_size=n, max_size=n)))
+        )
+    return frame
+
+
+def synthetic_generation(bundle_dir: Path, index: pl.DataFrame, model: ModelSpec, n_samples: int, rng):
+    """Plays the runner: writes ``n_samples`` random futures per index row as trajectory parquets.
+
+    Events are Poisson over the model's vocabulary (or every code when it has none); a row is left out of a
+    sample now and then, as a runner that emitted nothing for it would; a death ends the future.
+    """
+    codes = sorted(model.vocabulary) if model.vocabulary else [*CODES, *VALUE_BINS, "HR"]
+    (bundle_dir / "trajectories").mkdir()
+    for i in range(n_samples):
+        rows = []
+        for subject, pt in index.select("subject_id", "prediction_time").iter_rows():
+            if rng.random() < 0.1:
+                continue
+            rows.append((subject, pt, pt + timedelta(minutes=1), "NOOP", None))
+            times = np.sort(rng.uniform(0, 60, size=rng.poisson(8)))
+            death = np.inf
+            for t in times:
+                code = codes[rng.integers(len(codes))]
+                if t >= death:
+                    break
+                value = float(rng.uniform(40, 140)) if code.startswith("HR") else None
+                rows.append((subject, pt, pt + timedelta(days=float(t)), code, value))
+                if code in model.terminal_codes:
+                    death = t
+        pl.DataFrame(
+            {
+                "subject_id": [r[0] for r in rows],
+                "prediction_time": [r[1] for r in rows],
+                "time": [r[2] for r in rows],
+                "code": [r[3] for r in rows],
+                "numeric_value": [r[4] for r in rows],
+            },
+            schema={
+                "subject_id": pl.Int64,
+                "prediction_time": pl.Datetime("us"),
+                "time": pl.Datetime("us"),
+                "code": pl.String,
+                "numeric_value": pl.Float64,
+            },
+        ).write_parquet(bundle_dir / "trajectories" / f"{i}.parquet")
+
+
+@SETTINGS
+@given(task_configs(), models(), options(), indexes(), st.integers(0, 2**31 - 1))
+def test_future_only_tasks_run_end_to_end(cfg, model, opts, index, seed):
+    """Encode, infer, synthetic generation, decode: one row per index row, none dropped or invented."""
+    assume(is_future_only(cfg))
+    encoded = encode(cfg, model, opts)
+    event(f"assumptions: {sorted(map(str, encoded.assumptions)) or 'none'}")
+    rng = np.random.default_rng(seed)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = infer(encoded, index).write(tmp)
+        assert Query.read(out).query == encoded.query
+        synthetic_generation(out, index, model, opts.n_samples, rng)
+        try:
+            predictions = decode_bundle(out, options=DecodeOptions(seed=seed))
+        except ValueError as err:
+            # the only rejection: a row every sample left out has no trajectories at all
+            assert "no trajectories" in str(err), str(err)
+            event("rejected: a row without trajectories")
+            return
+    assert predictions.select("subject_id", "prediction_time").equals(
+        index.select("subject_id", "prediction_time")
+    )
+    assert {*COUNT_COLUMNS, "predicted_boolean_probability", "predicted_boolean_value"} <= set(
+        predictions.columns
+    )
+    if "boolean_value" in index.columns:
+        assert predictions["boolean_value"].to_list() == index["boolean_value"].to_list()
+    p = predictions["predicted_boolean_probability"]
+    n_valid, n_positive = predictions["n_valid"], predictions["n_positive"]
+    assert ((n_valid > 0) == p.is_not_null()).all()
+    assert (predictions["n_trajectories"] > 0).all()
+    assert (predictions["n_determinable"] >= n_valid).all() and (n_valid >= n_positive).all()
+    finite = p.drop_nulls().to_numpy()
+    assert ((finite >= 0) & (finite <= 1)).all(), finite
+    if p.null_count():
+        event("abstained: a row with nothing scored")
+
+
+@SETTINGS
+@given(arbitrary_task_configs())
+def test_tasks_that_are_not_future_only_are_rejected(cfg: TaskExtractorConfig):
+    """A task whose label can depend on data before the prediction time is rejected at encode."""
+    assume(not is_future_only(cfg))
+    model = ModelSpec(Path("model"), metadata={"vocabulary": CODES})
+    try:
+        encode(cfg, model)
+    except ValueError as err:
+        assert "future-only" in str(err), str(err)
+        return
+    raise AssertionError("a task that is not future-only was encoded")
+
+
+@SETTINGS
+@given(arbitrary_task_configs(), models())
+def test_arbitrary_tasks_encode_or_raise_value_error(cfg: TaskExtractorConfig, model: ModelSpec):
+    """Whatever ACES accepts, the encoder either encodes or rejects with a ValueError, never crashes."""
+    try:
+        encoded = encode(cfg, model)
+    except ValueError:
+        event("rejected")
+        return
+    event("encoded")
+    assert encoded.describe()
+    assert encoded.report
+    assert str(encoded.query)

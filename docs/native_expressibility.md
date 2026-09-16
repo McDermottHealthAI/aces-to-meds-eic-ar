@@ -17,8 +17,8 @@ converter's assumptions are all about what a sample cannot say:
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | *(empty set)*      | every predicate the task uses is in the vocabulary, its value constraints fall on bin edges, and it resolves within the generated span   | nothing: each trajectory's label is the literal one                                                                                                                           |
 | `HORIZON`          | the task can look past the generated span: an event-bounded window or gap, a record-end window, or a temporal reach longer than the span | what the model did not generate would not have changed the label (a temporal window past the span counts nothing; an event bound past it makes the trajectory undeterminable) |
-| `VALUE_BINS`       | a value-constrained predicate whose bounds are not bin edges                                                                             | the bins partly overlapping the constraint count as satisfying it: a weakening, one-sided                                                                                     |
-| `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                  | the predicate is an independent process distributed as a uniformly drawn vocabulary code, realized by splicing another sample's events of a drawn code                        |
+| `VALUE_BINS`       | a value-constrained predicate whose bounds are not bin edges (or whose constraint is dropped)                                            | the bins partly overlapping the constraint count as satisfying it: a weakening, one-sided                                                                                     |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                  | the predicate's events are a uniformly drawn vocabulary code's events on an independent future of the same row, observed until this trajectory's death                        |
 | `NEVER_OCCURS`     | a predicate outside the vocabulary, decoded as never occurring (`unmatched="keep"`)                                                      | the event never happens                                                                                                                                                       |
 
 These are a **set**, not a ladder: a task may need any combination. Death needs nothing. A generated
@@ -31,9 +31,9 @@ a conditional EveryQuery model, whose answers also account for the joint law.
 
 The property test's world is richer than the model's output can be: marked point processes with
 piecewise-constant rates per code (codes re-occur), coupled by a per-trajectory Gamma frailty, a valued
-code whose events carry a numeric value, out-of-vocabulary codes that are independent copies of a uniformly
-drawn vocabulary code's law, and, in *terminal* worlds, a `DEATH` code whose hazard rises after precursor
-codes and after which the stream ends.
+code whose events carry a numeric value, out-of-vocabulary codes whose events are those of a uniformly drawn
+vocabulary code in an independent future of the same row (its own frailty, its own death), and, in
+*terminal* worlds, a `DEATH` code whose hazard rises after precursor codes and after which the stream ends.
 
 The model's output is *projected* from the world's streams the way a perfect MEDS-EIC-AR would emit them:
 out-of-vocabulary codes are hidden, the valued code's events are emitted as the value-bin code they fall in
@@ -47,10 +47,12 @@ the world's full stream, values and all.
     used, value bounds on or off the bin edges, event-bounded windows), and `required_assumptions` on the
     rendered ACES configuration must say the same.
 - **In-vocabulary tasks are exact per trajectory**, in worlds with dependent codes, precursors, death as a
-    label or bound, the three death questions, and aligned value constraints: the counts of valid,
-    determinable, and positive trajectories match the literal reading exactly.
+    label or bound, the three death questions, and aligned value constraints: the counts of determinable,
+    scored, and positive trajectories match the literal reading exactly. The ACES rendering is deliberately
+    messy: split gaps, per-code or set predicates, shadow branches, criteria only on a sibling branch,
+    vacuous criteria, look-back label windows, trailing windows.
 - **Out-of-vocabulary tasks match in expectation** in worlds where the out-of-vocabulary process really is
-    an independent uniform copy, within sampling error.
+    a uniformly drawn code on an independent future, within sampling error, in terminal worlds too.
 - **Each assumption is needed**, deterministically: a generated span shorter than a temporal window biases
     the label negative (`HORIZON`); a value bound inside a bin biases it positive, while a bound on the edge is
     exact (`VALUE_BINS`); an out-of-vocabulary code that is a copy of an in-vocabulary code's *own* events, not
@@ -58,14 +60,20 @@ the world's full stream, values and all.
 - **Precursors do not matter.** The MOTOR counterexample world (a code that quadruples the death hazard)
     is exact here.
 
-## A gap the world found
+## A gap the world found, and its fix
 
-The marginal splice takes the stand-in code's events from a donor sample and does not cut them at the
-recipient's own death. On a real record nothing is observable after death, so a stand-in bound that falls
-past it ("`C0` or death before the first `X0`") resolves on events the record would never show, and the
-decoded probability is wrong even in a world where the out-of-vocabulary process is an honest independent
-copy. `test_marginal_splice_is_cut_at_death` pins it as an expected failure; the mixture families run on
-non-terminal worlds until the splice is cut at the recipient's terminal event.
+An earlier decoder took the stand-in code's events from a donor sample without cutting them at the
+recipient's own death. On a real record nothing is observable after death, so a stand-in bound that fell
+past it ("`C0` or death before the first `X0`") resolved on events the record would never show, and the
+decoded probability was wrong even in a world where the out-of-vocabulary process was an honest independent
+copy. The splice is now cut at the recipient trajectory's first terminal event (the model's `terminal_codes`,
+`MEDS_DEATH` by default when it is in the vocabulary), `test_marginal_splice_is_cut_at_death` pins it, and
+the mixture families run on terminal worlds.
+
+What the fix does not change is that the stand-in's events also end where the *donor's* record ends: a
+trajectory has nothing past its own death either. The assumption is stated accordingly (an independent
+future of the same row, not an uncensored process), and the world draws its out-of-vocabulary events the
+same way.
 
 ## Not covered
 
