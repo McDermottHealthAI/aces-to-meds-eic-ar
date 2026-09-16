@@ -69,6 +69,7 @@ N_FILES = 8  # trajectory samples per index row (one parquet each), as a runner 
 N_PSEUDO_ROWS = int(os.environ.get("MEICAR_TEST_ROWS", 50))  # replicates of each world row as index rows
 MAX_EXAMPLES = int(os.environ.get("MEICAR_TEST_EXAMPLES", 25))
 MARGINAL_DRAWS = 8
+DETERMINISTIC_ROWS = 50  # index rows in the deterministic checks, whatever the scale knobs say
 # A label window written backward from a later endpoint (``start: end - 1d``) needs the upstream labeler fix
 # for end-rooted label windows (mmcdermott/MEDS_trajectory_evaluation#46); this pins the fix branch.
 LOOKBACK_LABELS = True
@@ -778,21 +779,25 @@ def expected_assumptions(
 
 
 def run_round_trip(
-    world: World, task: NativeTask, deco: Decoration, generated_horizon_days: float | None = None
+    world: World,
+    task: NativeTask,
+    deco: Decoration,
+    generated_horizon_days: float | None = None,
+    n_rows: int = N_PSEUDO_ROWS,
 ):
     """Samples streams, projects and decodes them through the library, and evaluates them literally.
 
-    Every world row is replicated as ``N_PSEUDO_ROWS`` index rows, each with ``N_FILES`` sampled futures laid
-    out as a runner would (one parquet per sample holding every index row), cut at ``generated_horizon_days``
-    (the task's own horizon by default: the record is the generated span). Returns the library's per-index-
-    row scores and, aligned with the pseudo-rows, the literal verdicts of each pseudo-row's full streams.
+    Every world row is replicated as ``n_rows`` index rows, each with ``N_FILES`` sampled futures laid out as
+    a runner would (one parquet per sample holding every index row), cut at ``generated_horizon_days`` (the
+    task's own horizon by default: the record is the generated span). Returns the library's per-index- row
+    scores and, aligned with the pseudo-rows, the literal verdicts of each pseudo-row's full streams.
     """
     rng = np.random.default_rng(0)
     generated = task.horizon_days if generated_horizon_days is None else generated_horizon_days
-    n_pseudo = world.n_rows * N_PSEUDO_ROWS
+    n_pseudo = world.n_rows * n_rows
     pseudo_ids = list(range(1, n_pseudo + 1))
     # streams[file][pseudo]: file f of pseudo-row p is an independent future of that pseudo-row's world row
-    streams = [world.sample(N_PSEUDO_ROWS, task.horizon_days, rng) for _ in range(N_FILES)]
+    streams = [world.sample(n_rows, task.horizon_days, rng) for _ in range(N_FILES)]
     index = pl.DataFrame({"subject_id": pseudo_ids, "prediction_time": [T0] * n_pseudo})
     cfg = to_aces(task, deco)
     model = ModelSpec(Path("model"), metadata={"vocabulary": world.vocabulary})
@@ -823,7 +828,7 @@ def check_classifier(world: World, task: NativeTask, deco: Decoration, generated
     assert got == expected, f"classifier says {got}, construction implies {expected}\ntask: {task}\n{deco}"
 
 
-def check_exact(world: World, task: NativeTask, deco: Decoration) -> None:
+def check_exact(world: World, task: NativeTask, deco: Decoration, n_rows: int = N_PSEUDO_ROWS) -> None:
     """Per index row, the counts of valid, determinable, and positive trajectories must match exactly.
 
     An unresolved label window leaves a trajectory out of the decode's denominator either way, so validity is
@@ -831,7 +836,7 @@ def check_exact(world: World, task: NativeTask, deco: Decoration) -> None:
     when a later window hangs off the label window, and as undeterminable otherwise).
     """
     check_classifier(world, task, deco)
-    scores, verdicts = run_round_trip(world, task, deco)
+    scores, verdicts = run_round_trip(world, task, deco, n_rows=n_rows)
     got = []
     for n, n_valid, n_det, n_pos in scores.select(
         "n_trajectories", "n_valid", "n_determinable", "n_positive"
@@ -857,11 +862,10 @@ def check_exact(world: World, task: NativeTask, deco: Decoration) -> None:
 
 
 def pooled(
-    world: World, scores: pl.DataFrame, verdicts: list[list[Verdict]]
+    world: World, scores: pl.DataFrame, verdicts: list[list[Verdict]], n: int = N_PSEUDO_ROWS
 ) -> list[tuple[float, float, float]]:
     """Per world row: the decoded probability, the literal one, and five joint standard errors."""
     out = []
-    n = N_PSEUDO_ROWS
     for row in range(world.n_rows):
         chunk = [v for vs in verdicts[row * n : (row + 1) * n] for v in vs]
         truth_det = sum(v.determinable for v in chunk)
@@ -876,11 +880,11 @@ def pooled(
     return out
 
 
-def check_marginal(world: World, task: NativeTask, deco: Decoration) -> None:
+def check_marginal(world: World, task: NativeTask, deco: Decoration, n_rows: int = N_PSEUDO_ROWS) -> None:
     """Per world row, the decoded probability must match the truth over the world's own streams."""
     check_classifier(world, task, deco)
-    scores, verdicts = run_round_trip(world, task, deco)
-    for row, (lib, truth, tolerance) in enumerate(pooled(world, scores, verdicts)):
+    scores, verdicts = run_round_trip(world, task, deco, n_rows=n_rows)
+    for row, (lib, truth, tolerance) in enumerate(pooled(world, scores, verdicts, n_rows)):
         assume(not np.isnan(tolerance))
         assert abs(lib - truth) <= tolerance, (
             f"row {row}: library {lib:.3f} vs truth {truth:.3f} (5 sigma = {tolerance:.3f})"
@@ -977,7 +981,7 @@ def test_death_precursors_do_not_matter():
     """
     world = fixed_world({"C0": 0.1, "C1": 0.2, TERMINAL: 0.03}, multipliers={"C0": 4.0})
     for task in (Q1, Q2, Q3, C0_BEFORE_DEATH):
-        check_exact(world, task, PLAIN)
+        check_exact(world, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
 
 
 def test_horizon_is_needed():
@@ -986,8 +990,10 @@ def test_horizon_is_needed():
     task = NativeTask(frozenset({"C0"}), gap_hours=0, duration_hours=24 * 30)
     check_classifier(world, task, PLAIN, generated=10.0)
     assert Assumption.HORIZON in expected_assumptions(task, PLAIN, world, 10.0)
-    scores, verdicts = run_round_trip(world, task, PLAIN, generated_horizon_days=10.0)
-    ((lib, truth, tolerance),) = pooled(world, scores, verdicts)
+    scores, verdicts = run_round_trip(
+        world, task, PLAIN, generated_horizon_days=10.0, n_rows=DETERMINISTIC_ROWS
+    )
+    ((lib, truth, tolerance),) = pooled(world, scores, verdicts, DETERMINISTIC_ROWS)
     assert lib < truth - max(0.1, tolerance), f"short span: decoded {lib:.3f} vs truth {truth:.3f}"
 
 
@@ -995,11 +1001,11 @@ def test_value_bins_need_alignment():
     """A value bound on a bin edge is exact; one inside a bin counts the whole bin: biased above."""
     world = fixed_world({"C0": 0.05, VALUED: 0.1, TERMINAL: 0.001})
     aligned = NativeTask(frozenset({VALUED}), gap_hours=0, duration_hours=24 * 30, label_min=100.0)
-    check_exact(world, aligned, PLAIN)
+    check_exact(world, aligned, PLAIN, n_rows=DETERMINISTIC_ROWS)
     inside = replace(aligned, label_min=120.0)
     check_classifier(world, inside, PLAIN)
-    scores, verdicts = run_round_trip(world, inside, PLAIN)
-    ((lib, truth, tolerance),) = pooled(world, scores, verdicts)
+    scores, verdicts = run_round_trip(world, inside, PLAIN, n_rows=DETERMINISTIC_ROWS)
+    ((lib, truth, tolerance),) = pooled(world, scores, verdicts, DETERMINISTIC_ROWS)
     assert lib > truth + max(0.05, tolerance), f"bound inside a bin: decoded {lib:.3f} vs truth {truth:.3f}"
 
 
@@ -1008,11 +1014,11 @@ def test_marginal_mixture_is_needed():
     task = NativeTask(frozenset({"X0"}), gap_hours=0, duration_hours=24 * 30)
     copied = fixed_world({"C0": 0.1, "C1": 0.005, TERMINAL: 0.001}, oov=["X0"], oov_copies={"X0": "C0"})
     check_classifier(copied, task, PLAIN)
-    scores, verdicts = run_round_trip(copied, task, PLAIN)
-    ((lib, truth, tolerance),) = pooled(copied, scores, verdicts)
+    scores, verdicts = run_round_trip(copied, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
+    ((lib, truth, tolerance),) = pooled(copied, scores, verdicts, DETERMINISTIC_ROWS)
     assert abs(lib - truth) > max(0.1, tolerance), f"a copy of C0: decoded {lib:.3f} vs truth {truth:.3f}"
     independent = fixed_world({"C0": 0.1, "C1": 0.005, TERMINAL: 0.001}, oov=["X0"])
-    check_marginal(independent, task, PLAIN)
+    check_marginal(independent, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
 
 
 @pytest.mark.xfail(
@@ -1024,7 +1030,7 @@ def test_marginal_splice_is_cut_at_death():
     """An out-of-vocabulary bound in a terminal world: the stand-in's events must end with the record."""
     world = fixed_world({"C0": 0.01, "C1": 0.01, TERMINAL: 0.01}, oov=["X0"])
     task = NativeTask(frozenset({"C0", TERMINAL}), gap_hours=0, bound=frozenset({"X0"}))
-    check_marginal(world, task, PLAIN)
+    check_marginal(world, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
 
 
 @pytest.mark.parametrize(
