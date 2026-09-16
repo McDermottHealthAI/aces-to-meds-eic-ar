@@ -395,10 +395,10 @@ def required_assumptions(
         ['value_bins']
         >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model)))
         ['marginal_mixture']
-        >>> keep = EncodeOptions(unmatched="keep")
-        >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model, keep)))
+        >>> oov = task(PlainPredicateConfig("LAB//X"))
+        >>> sorted(map(str, required_assumptions(oov, sample_model, EncodeOptions(unmatched="keep"))))
         ['never_occurs']
-        >>> required_assumptions(task(PlainPredicateConfig("LAB//X")), ModelSpec(Path("."), {"vocabulary": []}))
+        >>> required_assumptions(oov, ModelSpec(Path("."), {"vocabulary": []}))
         Traceback (most recent call last):
             ...
         ValueError: Predicate 'label' is decoded as a marginal, but the model declares an empty vocabulary to

@@ -495,7 +495,8 @@ def evaluate(query: TrajectoryQuery, oracle: Oracle, options: DecodeOptions | No
             parts = [own.select(pseudo, TIME, CODE, NUMERIC_VALUE)]
             for m, marginal in enumerate(marginals):
                 code = marginal.codes[int(rng.integers(len(marginal.codes)))]
-                donor = frames[(i + 1 + k + m) % n] if n > 1 else frame
+                # the donor cycles through the OTHER samples: never the sample being labeled
+                donor = frames[(i + 1 + (k + m) % (n - 1)) % n] if n > 1 else frame
                 spliced = donor.filter(pl.col(CODE) == code).join(pairs, on=INDEX_COLUMNS, how="inner")
                 if ends is not None:
                     spliced = spliced.join(ends, on=_ROW, how="left").filter(
