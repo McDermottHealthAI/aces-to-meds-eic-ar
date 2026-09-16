@@ -293,8 +293,8 @@ def analyze(
         if normalized.plain_predicates[name].code == MARGINAL_CODE:
             if not vocabulary:
                 raise ValueError(
-                    f"Predicate '{name}' is decoded as a marginal, but the model declares an empty vocabulary "
-                    "to draw its stand-in code from."
+                    f"Predicate '{name}' is decoded as a marginal, but the model declares an empty "
+                    "vocabulary to draw its stand-in code from."
                 )
             marginals.append(MarginalDraw(name, tuple(vocabulary)))
             notes.append(
