@@ -13,13 +13,13 @@ precedes it, how many times a code recurs. Labeling the samples with the task li
 those that fail its criteria, is exact for any task — **as far as the sample says what happened**. The
 converter's assumptions are all about what a sample cannot say:
 
-| `Assumption`       | When                                                                                                                                     | What is assumed                                                                                                                                                               |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| *(empty set)*      | every predicate the task uses is in the vocabulary, its value constraints fall on bin edges, and it resolves within the generated span   | nothing: each trajectory's label is the literal one                                                                                                                           |
-| `HORIZON`          | the task can look past the generated span: an event-bounded window or gap, a record-end window, or a temporal reach longer than the span | what the model did not generate would not have changed the label (a temporal window past the span counts nothing; an event bound past it makes the trajectory undeterminable) |
-| `VALUE_BINS`       | a value-constrained predicate whose bounds are not bin edges (or whose constraint is dropped)                                            | the bins partly overlapping the constraint count as satisfying it: a weakening, one-sided                                                                                     |
-| `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                  | the predicate's events are a uniformly drawn vocabulary code's events on an independent future of the same row, observed until this trajectory's death                        |
-| `NEVER_OCCURS`     | a predicate outside the vocabulary, decoded as never occurring (`unmatched="keep"`)                                                      | the event never happens                                                                                                                                                       |
+| `Assumption`       | When                                                                                                                                                                | What is assumed                                                                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| *(empty set)*      | every predicate the task uses is in the vocabulary, every value bin its value constraints overlap lies inside them, and it resolves within the generated span       | nothing: each trajectory's label is the literal one                                                                                                                           |
+| `HORIZON`          | the task can look past the generated span: an event-bounded window or gap, a record-end window, or a temporal reach longer than the span                            | what the model did not generate would not have changed the label (a temporal window past the span counts nothing; an event bound past it makes the trajectory undeterminable) |
+| `VALUE_BINS`       | a value constraint a value bin only partly satisfies (read with ACES's inclusivity: an unset flag is exclusive), a code without value bins, or a dropped constraint | the bins partly satisfying the constraint (or every event of the bare code) count as satisfying it: a weakening, one-sided                                                    |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                                             | the predicate's events are a uniformly drawn vocabulary code's events on an independent future of the same row, observed until this trajectory's death                        |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary, decoded as never occurring (`unmatched="keep"`)                                                                                 | the event never happens (the predicate keeps its code and value constraint, so it matches no emitted event)                                                                   |
 
 These are a **set**, not a ladder: a task may need any combination. Death needs nothing. A generated
 trajectory that ends at death is exactly what the task would see on the real record, so precursors, and the
@@ -54,9 +54,9 @@ the world's full stream, values and all.
 - **Out-of-vocabulary tasks match in expectation** in worlds where the out-of-vocabulary process really is
     a uniformly drawn code on an independent future, within sampling error, in terminal worlds too.
 - **Each assumption is needed**, deterministically: a generated span shorter than a temporal window biases
-    the label negative (`HORIZON`); a value bound inside a bin biases it positive, while a bound on the edge is
-    exact (`VALUE_BINS`); an out-of-vocabulary code that is a copy of an in-vocabulary code's *own* events, not
-    an independent one, is decoded wrongly (`MARGINAL_MIXTURE`).
+    the label negative (`HORIZON`); a value bound inside a bin biases it positive, while an inclusive bound on
+    a lower-closed bin edge is exact (`VALUE_BINS`); an out-of-vocabulary code that is a copy of an
+    in-vocabulary code's *own* events, not an independent one, is decoded wrongly (`MARGINAL_MIXTURE`).
 - **Precursors do not matter.** The MOTOR counterexample world (a code that quadruples the death hazard)
     is exact here.
 

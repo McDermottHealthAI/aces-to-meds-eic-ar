@@ -94,19 +94,26 @@ should cover.
 
 ### Assumption 2: value bins (`VALUE_BINS`)
 
-A value-constrained predicate resolves onto the vocabulary's quantized value-bin codes. A bound on a bin
-edge is exact; a bound inside a bin includes the partly overlapping bin (or, without quantized values, the
-bare code): a one-sided weakening, positive-biased.
+A value-constrained predicate resolves onto the vocabulary's quantized value-bin codes that overlap its
+constraint. Both are intervals of the real line: the constraint as ACES reads it (a bound is inclusive only
+when its `value_min_inclusive` / `value_max_inclusive` flag is set, so `value_min=100` means `> 100`), and
+each bin with its own brackets (infinite ends open). The reading is exact when every overlapping bin lies
+inside the constraint (`>= 100` against `[100.0,120.0)`). A bin that only partly satisfies it is included
+(a bound inside a bin, or `> 100` against `[100.0,120.0)`, which holds 100), and a matched code the
+vocabulary holds without value bins is read as its bare code with the constraint dropped (as every code is
+without quantized values): a one-sided weakening, positive-biased. Gaps in a bin tiling (values the
+constraint admits that no bin covers, which the model cannot emit) are not detected.
 
 ### Assumption 3: out-of-vocabulary predicates (`MARGINAL_MIXTURE`, `NEVER_OCCURS`)
 
-A predicate the model cannot emit never appears on a trajectory. Under `unmatched="keep"` it is read as never
-occurring. Under `unmatched="marginal"` (the default) it is read as **an independent process distributed as a
-uniformly drawn vocabulary code**, realized at decode time: for each sample and each of `marginal_draws`
-draws, a code is drawn uniformly from the vocabulary, that code's events are taken from an *independent
-sample of the same row* (another trajectory file), cut at the recipient trajectory's first terminal event
-(death), relabeled with a sentinel code, spliced into the sample, and the predicate is pointed at the
-sentinel:
+A predicate the model cannot emit (no code, value bin, or bare code of the vocabulary matches it) never
+appears on a trajectory. Under `unmatched="keep"` it is read as never occurring: it keeps its code and its
+value constraint, so it matches no emitted event. Under `unmatched="marginal"` (the default) it is read as
+**an independent process distributed as a uniformly drawn vocabulary code**, realized at decode time: for each
+sample and each of `marginal_draws` draws, a code is drawn uniformly from the vocabulary, that code's events
+are taken from an *independent sample of the same row* (another trajectory file), cut at the recipient
+trajectory's first terminal event (death), relabeled with a sentinel code, spliced into the sample, and the
+predicate is pointed at the sentinel:
 
 ```text
 P = E_{c ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c])} | scored(tau (+) x:=tau'[c]) ]

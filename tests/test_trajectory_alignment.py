@@ -279,7 +279,10 @@ def to_aces(task: NativeTask, deco: Decoration) -> TaskExtractorConfig:
     }
     for code in sorted(task.gap_forbids | deco.extra_codes | (task.gap_bound or frozenset())):
         if code == VALUED and task.label_min is not None:
-            predicates[f"code_{code}"] = PlainPredicateConfig(code, value_min=task.label_min)
+            # the literal reading counts values at or above the bound: an inclusive ACES bound
+            predicates[f"code_{code}"] = PlainPredicateConfig(
+                code, value_min=task.label_min, value_min_inclusive=True
+            )
         else:
             predicates[f"code_{code}"] = PlainPredicateConfig(code)
 
@@ -371,6 +374,9 @@ def to_yaml(cfg: TaskExtractorConfig) -> dict:
                 predicates[name]["value_min"] = p.value_min
             if p.value_max is not None:
                 predicates[name]["value_max"] = p.value_max
+            for flag in ("value_min_inclusive", "value_max_inclusive"):
+                if getattr(p, flag) is not None:
+                    predicates[name][flag] = getattr(p, flag)
     windows = {}
     for name, w in cfg.windows.items():
         entry = {

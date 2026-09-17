@@ -10,9 +10,10 @@ This used to live in ``aces_relaxations`` and moved here when that package was t
 structure for its public release: which codes a model can express is a property of the model, not of ACES.
 """
 
+import math
 import re
 from collections.abc import Iterable
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from aces.config import PlainPredicateConfig, TaskExtractorConfig
 
@@ -73,6 +74,98 @@ def _parse_bound(text: str) -> float:
     return float(text)
 
 
+class _Interval(NamedTuple):
+    """An interval of the real line.
+
+    Build it with ``_interval`` so that an infinite end is always open.
+    """
+
+    lo: float
+    lo_closed: bool
+    hi: float
+    hi_closed: bool
+
+
+def _interval(lo: float, lo_closed: bool, hi: float, hi_closed: bool) -> _Interval:
+    """Returns the interval, with infinite ends open (numeric values are finite).
+
+    Examples:
+        >>> _interval(float("-inf"), True, 60.0, False)
+        _Interval(lo=-inf, lo_closed=False, hi=60.0, hi_closed=False)
+    """
+    return _Interval(lo, lo_closed and math.isfinite(lo), hi, hi_closed and math.isfinite(hi))
+
+
+def _is_empty(interval: _Interval) -> bool:
+    """Returns whether the interval contains no value.
+
+    Examples:
+        >>> _is_empty(_interval(5.0, True, 5.0, True)), _is_empty(_interval(5.0, True, 5.0, False))
+        (False, True)
+        >>> _is_empty(_interval(6.0, True, 5.0, True))
+        True
+    """
+    return interval.lo > interval.hi or (
+        interval.lo == interval.hi and not (interval.lo_closed and interval.hi_closed)
+    )
+
+
+def _intersection(a: _Interval, b: _Interval) -> _Interval:
+    """Returns the intersection of two intervals (possibly empty).
+
+    Examples:
+        >>> _intersection(_interval(60.0, True, 100.0, False), _interval(100.0, True, 120.0, False))
+        _Interval(lo=100.0, lo_closed=True, hi=100.0, hi_closed=False)
+        >>> _intersection(_interval(60.0, True, 100.0, True), _interval(100.0, True, float("inf"), False))
+        _Interval(lo=100.0, lo_closed=True, hi=100.0, hi_closed=True)
+    """
+    if a.lo == b.lo:
+        lo, lo_closed = a.lo, a.lo_closed and b.lo_closed
+    else:
+        lo, lo_closed = max((a.lo, a.lo_closed), (b.lo, b.lo_closed))
+    if a.hi == b.hi:
+        hi, hi_closed = a.hi, a.hi_closed and b.hi_closed
+    else:
+        hi, hi_closed = min((a.hi, a.hi_closed), (b.hi, b.hi_closed))
+    return _Interval(lo, lo_closed, hi, hi_closed)
+
+
+def _constraint_interval(predicate: PlainPredicateConfig) -> _Interval:
+    """Returns the values a predicate's value constraint admits, with ACES's inclusivity semantics.
+
+    ACES's ``MEDS_eval_expr`` makes a bound inclusive only when its flag is truthy: unset (``None``) is
+    exclusive.
+
+    Examples:
+        >>> _constraint_interval(PlainPredicateConfig("HR", value_min=100))
+        _Interval(lo=100.0, lo_closed=False, hi=inf, hi_closed=False)
+        >>> _constraint_interval(PlainPredicateConfig("HR", 60, 100, True, None))
+        _Interval(lo=60.0, lo_closed=True, hi=100.0, hi_closed=False)
+    """
+    lo = float("-inf") if predicate.value_min is None else float(predicate.value_min)
+    hi = float("inf") if predicate.value_max is None else float(predicate.value_max)
+    return _interval(lo, bool(predicate.value_min_inclusive), hi, bool(predicate.value_max_inclusive))
+
+
+def _value_bins(vocabulary: Iterable[str]) -> dict[str, list[tuple[str, _Interval]]]:
+    """Returns the vocabulary's value-bin codes and their intervals, keyed by base code.
+
+    Examples:
+        >>> _value_bins(["HR", "HR//value_(-inf,60.0]", "HR//value_[60.0,100.0)"])
+        {'HR': [('HR//value_(-inf,60.0]', _Interval(lo=-inf, lo_closed=False, hi=60.0, hi_closed=True)),
+                ('HR//value_[60.0,100.0)', _Interval(lo=60.0, lo_closed=True, hi=100.0, hi_closed=False))]}
+    """
+    bins: dict[str, list[tuple[str, _Interval]]] = {}
+    for code in vocabulary:
+        m = VALUE_BIN.match(code)
+        if m:
+            interval = _interval(
+                _parse_bound(m["lo"]), m["lo_br"] == "[", _parse_bound(m["hi"]), m["hi_br"] == "]"
+            )
+            bins.setdefault(m["base"], []).append((code, interval))
+    return bins
+
+
 def quantized_value_codes(
     predicate: PlainPredicateConfig,
     vocabulary: Iterable[str],
@@ -81,60 +174,160 @@ def quantized_value_codes(
     r"""Returns the quantized value-bin codes a value-constrained plain predicate matches.
 
     Everything-is-code tokenizations join a code with a bin of its numeric value into one code, named like
-    ``HR//value_[102.6,105.1)``. A predicate such as "``HR`` with value at least 100" then corresponds to the
-    set of ``HR`` bin codes whose interval lies in ``[100, inf)``.
+    ``HR//value_[102.6,105.1)``. A predicate such as "``HR`` with value above 100" then corresponds to the set
+    of ``HR`` bin codes whose interval lies in ``(100, inf)``.
+
+    Both sides are read as intervals of the real line. The constraint uses ACES's semantics
+    (``PlainPredicateConfig.MEDS_eval_expr``): a bound is inclusive only when its ``value_*_inclusive`` flag
+    is truthy, so the default (``None``) is *exclusive* and ``value_min=100`` means ``> 100``. A bin uses its
+    own brackets: ``[`` / ``]`` closed, ``(`` / ``)`` open. Infinite bounds (``-inf`` / ``inf``) are open
+    whatever their bracket, as numeric values are finite. A bin is *inside* the constraint when every value in
+    it satisfies the constraint, and *overlaps* it when some value in it does. A bin containing no value (like
+    ``[5.0,5.0)``) matches nothing.
 
     Args:
         predicate: A plain predicate with ``value_min`` and / or ``value_max``.
         vocabulary: The codes the model can express.
-        partial: What to do with a bin that only partly overlaps the constraint's range: include it (a
-            weakening) or exclude it (a strengthening).
+        partial: What to do with a bin that only partly overlaps the constraint: include it (``"include"``, a
+            weakening: every overlapping bin is returned) or exclude it (``"exclude"``, a strengthening: only
+            bins inside the constraint are returned).
 
     Returns:
         The matching bin codes, sorted. A predicate without value constraints matches nothing here (use
-        ``matching_codes``).
+        ``matching_codes``). The reading is exact when both ``partial`` policies return the same codes
+        (every overlapping bin lies inside the constraint). Gaps in a bin tiling (values the constraint admits
+        that no bin covers, which the model cannot emit) are not detected.
+
+    Raises:
+        ValueError: If ``partial`` is not ``"include"`` or ``"exclude"``.
 
     Examples:
         >>> vocab = [
         ...     "HR//value_[-inf,60.0)", "HR//value_[60.0,100.0)", "HR//value_[100.0,120.0)",
         ...     "HR//value_[120.0,inf)", "HR", "SBP//value_[90.0,140.0)",
         ... ]
+
+    An unset inclusivity flag is exclusive: ``value_min=100`` means ``> 100``, which ``[100.0,120.0)`` only
+    partly satisfies (100 is in the bin but fails the constraint):
+
         >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=100), vocab)
         ['HR//value_[100.0,120.0)', 'HR//value_[120.0,inf)']
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=100), vocab, partial="exclude")
+        ['HR//value_[120.0,inf)']
+
+    With ``value_min_inclusive=True`` it means ``>= 100``, which the bin satisfies entirely, so the reading is
+    exact:
+
+        >>> ge_100 = PlainPredicateConfig("HR", value_min=100, value_min_inclusive=True)
+        >>> quantized_value_codes(ge_100, vocab)
+        ['HR//value_[100.0,120.0)', 'HR//value_[120.0,inf)']
+        >>> quantized_value_codes(ge_100, vocab, partial="exclude")
+        ['HR//value_[100.0,120.0)', 'HR//value_[120.0,inf)']
+
+    ``<= 60`` overlaps ``[60.0,100.0)`` at the single value 60; ``< 60`` does not overlap it at all:
+
+        >>> le_60 = PlainPredicateConfig("HR", value_max=60, value_max_inclusive=True)
+        >>> quantized_value_codes(le_60, vocab)
+        ['HR//value_[-inf,60.0)', 'HR//value_[60.0,100.0)']
+        >>> quantized_value_codes(le_60, vocab, partial="exclude")
+        ['HR//value_[-inf,60.0)']
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_max=60), vocab)
+        ['HR//value_[-inf,60.0)']
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_max=60), vocab, partial="exclude")
+        ['HR//value_[-inf,60.0)']
+
+    Two-sided constraints, a partly overlapping bin inside a range, and the ``regex`` / ``any`` code forms:
+
+        >>> in_range = PlainPredicateConfig("HR", 60, 100, value_min_inclusive=True)
+        >>> quantized_value_codes(in_range, vocab), quantized_value_codes(in_range, vocab, partial="exclude")
+        (['HR//value_[60.0,100.0)'], ['HR//value_[60.0,100.0)'])
         >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=110), vocab)
         ['HR//value_[100.0,120.0)', 'HR//value_[120.0,inf)']
         >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=110), vocab, partial="exclude")
         ['HR//value_[120.0,inf)']
-        >>> quantized_value_codes(PlainPredicateConfig("HR", value_max=60, value_max_inclusive=False), vocab)
-        ['HR//value_[-inf,60.0)']
         >>> quantized_value_codes(PlainPredicateConfig(code={"regex": "^HR$"}, value_min=100), vocab)
         ['HR//value_[100.0,120.0)', 'HR//value_[120.0,inf)']
+        >>> quantized_value_codes(PlainPredicateConfig(code={"any": ["HR", "SBP"]}, value_max=90), vocab)
+        ['HR//value_[-inf,60.0)', 'HR//value_[60.0,100.0)']
+
+    Bins use their own brackets. Under the upper-closed convention ``(lo,hi]``, ``> 100`` is exact and
+    ``>= 100`` overlaps ``(60.0,100.0]`` at 100; a closed bin ``[60.0,100.0]`` likewise overlaps ``>= 100``:
+
+        >>> upper_closed = ["HR//value_(-inf,60.0]", "HR//value_(60.0,100.0]", "HR//value_(100.0,inf)"]
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=100), upper_closed, partial="exclude")
+        ['HR//value_(100.0,inf)']
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=100), upper_closed)
+        ['HR//value_(100.0,inf)']
+        >>> quantized_value_codes(ge_100, upper_closed)
+        ['HR//value_(100.0,inf)', 'HR//value_(60.0,100.0]']
+        >>> quantized_value_codes(ge_100, upper_closed, partial="exclude")
+        ['HR//value_(100.0,inf)']
+        >>> quantized_value_codes(ge_100, ["HR//value_[60.0,100.0]", "HR//value_(60.0,100.0)"])
+        ['HR//value_[60.0,100.0]']
+        >>> quantized_value_codes(le_60, upper_closed, partial="exclude")
+        ['HR//value_(-inf,60.0]']
+
+    Infinite bounds are open whatever their bracket, so ``[-inf,60.0)`` and ``[120.0,inf]`` lie inside
+    ``> -inf`` and ``< inf``; a point bin ``[5.0,5.0]`` holds one value and an empty bin ``[5.0,5.0)`` none:
+
+        >>> above_minus_inf = PlainPredicateConfig("HR", value_min=float("-inf"))
+        >>> quantized_value_codes(above_minus_inf, vocab, partial="exclude")
+        ['HR//value_[-inf,60.0)', 'HR//value_[100.0,120.0)',
+         'HR//value_[120.0,inf)', 'HR//value_[60.0,100.0)']
+        >>> below_inf = PlainPredicateConfig("HR", value_max=float("inf"))
+        >>> quantized_value_codes(below_inf, ["HR//value_[120.0,inf]"], partial="exclude")
+        ['HR//value_[120.0,inf]']
+        >>> points = ["HR//value_[5.0,5.0]", "HR//value_[5.0,5.0)"]
+        >>> quantized_value_codes(PlainPredicateConfig("HR", 5, 5, True, True), points, partial="exclude")
+        ['HR//value_[5.0,5.0]']
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=0), points, partial="include")
+        ['HR//value_[5.0,5.0]']
+
+    A predicate without value constraints matches nothing, and ``partial`` is validated:
+
         >>> quantized_value_codes(PlainPredicateConfig("HR"), vocab)
         []
+        >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=1), vocab, partial="sometimes")
+        Traceback (most recent call last):
+            ...
+        ValueError: Unknown partial policy 'sometimes'; expected one of ['include', 'exclude'].
     """
+    if partial not in ("include", "exclude"):
+        raise ValueError(f"Unknown partial policy '{partial}'; expected one of ['include', 'exclude'].")
     if predicate.value_min is None and predicate.value_max is None:
         return []
 
-    lo = float("-inf") if predicate.value_min is None else float(predicate.value_min)
-    hi = float("inf") if predicate.value_max is None else float(predicate.value_max)
-
-    bins: dict[str, list[tuple[str, float, float]]] = {}
-    for code in vocabulary:
-        m = VALUE_BIN.match(code)
-        if m:
-            bins.setdefault(m["base"], []).append((code, _parse_bound(m["lo"]), _parse_bound(m["hi"])))
-
-    base_predicate = PlainPredicateConfig(predicate.code)
-    bases = matching_codes(base_predicate, bins)
+    constraint = _constraint_interval(predicate)
+    bins = _value_bins(vocabulary)
 
     out = []
-    for base in bases:
-        for code, b_lo, b_hi in bins[base]:
-            inside = lo <= b_lo and b_hi <= hi
-            overlaps = b_lo < hi and lo < b_hi
-            if inside or (partial == "include" and overlaps):
+    for base in matching_codes(PlainPredicateConfig(predicate.code), bins):
+        for code, interval in bins[base]:
+            if _is_empty(interval):
+                continue
+            meet = _intersection(interval, constraint)
+            inside = meet == interval  # a non-empty interval equals its intersection iff it is a subset
+            if inside or (partial == "include" and not _is_empty(meet)):
                 out.append(code)
     return sorted(out)
+
+
+def _value_constrained_codes(predicate: PlainPredicateConfig, vocabulary: list[str]) -> list[str]:
+    """Resolves a value-constrained predicate per matched code: overlapping bins, else the bare code.
+
+    Examples:
+        >>> vocab = ["HR", "HR//value_[-inf,100.0)", "HR//value_[100.0,inf)", "HRV", "SBP"]
+        >>> _value_constrained_codes(PlainPredicateConfig(code={"regex": "^HR"}, value_min=100), vocab)
+        ['HR//value_[100.0,inf)', 'HRV']
+        >>> _value_constrained_codes(PlainPredicateConfig("DBP", value_min=100), vocab)
+        []
+    """
+    bins = _value_bins(vocabulary)
+    base = PlainPredicateConfig(predicate.code)
+    binned = set(matching_codes(base, bins))
+    bare_vocabulary = [c for c in vocabulary if not VALUE_BIN.match(c)]
+    bare = [c for c in matching_codes(base, bare_vocabulary) if c not in binned]
+    return sorted(quantized_value_codes(predicate, vocabulary) + bare)
 
 
 def vocabulary_matches(task_cfg: TaskExtractorConfig, vocabulary: Iterable[str]) -> dict[str, list[str]]:
@@ -166,13 +359,19 @@ def restrict_to_vocabulary(
         task_cfg: The task configuration to modify.
         vocabulary: The codes the model can express.
         unmatched: What to do with predicates matching no vocabulary code: replace their code with
-            ``marginal_code`` (``"marginal"``), leave them untouched (``"keep"``), or raise (``"error"``).
+            ``marginal_code`` (``"marginal"``), leave them untouched (``"keep"``), or raise (``"error"``). A
+            kept predicate keeps its value constraint too, so it still matches no event the model emits.
         marginal_code: The sentinel code standing in for unmatched predicates.
-        drop_value_constraints: Whether to drop ``value_min`` / ``value_max`` bounds (a weakening). If
-            ``False``, predicates with value bounds raise.
+        drop_value_constraints: Whether to drop ``value_min`` / ``value_max`` bounds of the predicates this
+            rewrites (a weakening). If ``False``, predicates with value bounds raise.
         quantized_values: Whether to resolve value-constrained predicates onto the vocabulary's quantized
-            value-bin codes (see ``quantized_value_codes``) instead of dropping the constraint. Such a
-            predicate then matches its bin codes and carries no value constraint.
+            value-bin codes (see ``quantized_value_codes``, with bins partly overlapping the constraint
+            included) instead of dropping the constraint. Resolution is per matched code: a code with
+            value-bin codes contributes the bins overlapping the constraint (not its bare code, whose events
+            carry no binned value), and a code without any contributes its bare code, the constraint dropped
+            (a weakening). A predicate resolved this way carries no value constraint; one that resolves to
+            nothing (no matching code, or bins none of which overlap its constraint) is handled per
+            ``unmatched``.
 
     Returns:
         The modified configuration.
@@ -232,10 +431,46 @@ def restrict_to_vocabulary(
 
     With ``quantized_values``, a value-constrained predicate becomes the value-bin codes it matches:
 
+        >>> def glucose(cfg): return cfg.plain_predicates["high_glucose"]
         >>> binned = ["ADMISSION", "LAB//GLUCOSE//value_[0.0,200.0)", "LAB//GLUCOSE//value_[200.0,inf)"]
         >>> cfg = restrict_to_vocabulary(make_cfg(), binned, quantized_values=True)
-        >>> cfg.plain_predicates["high_glucose"].code, cfg.plain_predicates["high_glucose"].value_min
+        >>> glucose(cfg).code, glucose(cfg).value_min
         ('LAB//GLUCOSE//value_[200.0,inf)', None)
+
+    A value-constrained predicate whose code has no value-bin codes but is itself in the vocabulary resolves
+    onto that bare code with the constraint dropped, rather than matching nothing:
+
+        >>> cfg = restrict_to_vocabulary(make_cfg(), vocab, quantized_values=True)
+        >>> glucose(cfg).code, glucose(cfg).value_min
+        ('LAB//GLUCOSE', None)
+
+    Resolution is per matched code: bins for a code that has them (never its bare code), the bare code for one
+    that has none:
+
+        >>> cfg = make_cfg()
+        >>> glucose(cfg).code = {"regex": "^LAB//"}
+        >>> cfg = restrict_to_vocabulary(cfg, [*binned, "LAB//GLUCOSE", "LAB//K"], quantized_values=True)
+        >>> glucose(cfg).code, glucose(cfg).value_min
+        ({'any': ['LAB//GLUCOSE//value_[200.0,inf)', 'LAB//K']}, None)
+
+    A predicate matching nothing keeps its code *and* its value constraint under ``unmatched="keep"``, so it
+    still matches no event the model emits; under ``"marginal"`` it becomes the sentinel. That includes a code
+    whose bins all lie outside the constraint:
+
+        >>> no_glucose = ["ADMISSION", "ICD9//250.1"]
+        >>> low_bins = ["ADMISSION", "LAB//GLUCOSE//value_[0.0,150.0)"]
+        >>> for vocabulary, quantized in [(no_glucose, False), (no_glucose, True), (low_bins, True)]:
+        ...     for policy in ("keep", "marginal"):
+        ...         cfg = restrict_to_vocabulary(
+        ...             make_cfg(), vocabulary, unmatched=policy, quantized_values=quantized
+        ...         )
+        ...         print(policy, glucose(cfg).code, glucose(cfg).value_min)
+        keep LAB//GLUCOSE 200
+        marginal _MARGINAL_ None
+        keep LAB//GLUCOSE 200
+        marginal _MARGINAL_ None
+        keep LAB//GLUCOSE 200
+        marginal _MARGINAL_ None
 
         >>> restrict_to_vocabulary(make_cfg(), vocab, unmatched="sometimes")
         Traceback (most recent call last):
@@ -255,7 +490,7 @@ def restrict_to_vocabulary(
     ]
     if quantized_values:
         for name in with_values:
-            matches[name] = quantized_value_codes(task_cfg.plain_predicates[name], vocabulary)
+            matches[name] = _value_constrained_codes(task_cfg.plain_predicates[name], vocabulary)
         drop_value_constraints = True
     if with_values and not drop_value_constraints:
         raise ValueError(f"Predicates have value constraints, which cannot be expressed: {with_values}.")
@@ -270,6 +505,9 @@ def restrict_to_vocabulary(
             pred.code = codes[0] if len(codes) == 1 else {"any": codes}
         elif unmatched == "marginal":
             pred.code = marginal_code
+        else:
+            # kept as is, value constraint included: it matches no event the model emits
+            continue
 
         if drop_value_constraints:
             pred.value_min = None

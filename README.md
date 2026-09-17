@@ -86,13 +86,13 @@ where `label` is ACES's reading of the task on the trajectory and `scored` means
 and every criterion holds. `encode` names the **assumptions** under which that expectation is the task's
 answer, as a set (empty when the task is natively expressible):
 
-| `Assumption`       | When                                                                                    | What is assumed                                                                                                                   |
-| ------------------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| *(empty)*          | in-vocabulary predicates, value bounds on bin edges, resolves within the generated span | nothing: each trajectory's label is the literal one                                                                               |
-| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span  | what was not generated would not have changed the label                                                                           |
-| `VALUE_BINS`       | a value constraint not on a bin edge                                                    | partly overlapping bins count as satisfying it (a one-sided weakening)                                                            |
-| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`, the default)                | it is a uniformly drawn vocabulary code's process on an independent future of the same row, observed until the trajectory's death |
-| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                 | it never happens                                                                                                                  |
+| `Assumption`       | When                                                                                                                  | What is assumed                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| *(empty)*          | in-vocabulary predicates, value constraints every overlapping value bin satisfies, resolves within the generated span | nothing: each trajectory's label is the literal one                                                                               |
+| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span                                | what was not generated would not have changed the label                                                                           |
+| `VALUE_BINS`       | a value constraint a value bin only partly satisfies, or on a code without value bins                                 | partly satisfying bins (or every event of the bare code) count as satisfying it (a one-sided weakening)                           |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`, the default)                                              | it is a uniformly drawn vocabulary code's process on an independent future of the same row, observed until the trajectory's death |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                                               | it never happens (the predicate keeps its code and value constraint, so it matches no emitted event)                              |
 
 Death needs nothing: a trajectory that ends at death is what the task would see on the real record, so the
 three death questions that MOTOR's output cannot determine (a code within a window, given survival through
@@ -104,8 +104,12 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
 `relaxation_report.md`:
 
 - predicates are rewritten into the codes the model can emit (`restrict_to_vocabulary`), with
-    value-constrained predicates mapped onto quantized value-bin codes (`HR//value_[100.0,120.0)`-style,
-    `quantized_value_codes`);
+    value-constrained predicates mapped onto the quantized value-bin codes (`HR//value_[100.0,120.0)`-style,
+    `quantized_value_codes`) that overlap the constraint. The constraint is read as ACES reads it (a bound is
+    inclusive only when its `value_min_inclusive` / `value_max_inclusive` flag is set, so `value_min=100`
+    means `> 100`) and each bin with its own brackets: the reading is exact when every overlapping bin lies
+    inside the constraint. A matched code the vocabulary holds without value bins is read as its bare code,
+    the constraint dropped (`VALUE_BINS`), never as out of vocabulary;
 - a predicate matching no emittable code is, by default, decoded as a **marginal**: at decode time each
     trajectory sample is labeled under `marginal_draws` independent code draws; for each draw, the drawn
     code's events are taken from an **independent sample of the same row** (another trajectory file), cut at

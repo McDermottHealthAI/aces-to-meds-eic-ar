@@ -11,9 +11,11 @@ cannot say:
   end of the record, or a temporal reach longer than the span the runner generates. A temporal window past
   the span counts nothing; an event bound past it makes the trajectory undeterminable. Exact only if what was
   not generated would not have changed the label.
-- **Value bins** (:attr:`Assumption.VALUE_BINS`): a value-constrained predicate whose bounds are not edges of
-  the vocabulary's value bins is resolved onto every bin overlapping the constraint, partly overlapping bins
-  included (or, without quantized values, onto the bare code): a one-sided weakening.
+- **Value bins** (:attr:`Assumption.VALUE_BINS`): a value-constrained predicate is resolved onto every value
+  bin overlapping its constraint, read as ACES reads it (a bound is inclusive only when its flag says so).
+  When a bin only partly satisfies the constraint, when a matched code has no value bins (it is read as its
+  bare code), or without quantized values (the bare code), part of the constraint is dropped: a one-sided
+  weakening.
 - **Out-of-vocabulary predicates** (:attr:`Assumption.MARGINAL_MIXTURE`, :attr:`Assumption.NEVER_OCCURS`): a
   predicate the model cannot emit is decoded as an independent process distributed as a uniformly drawn
   vocabulary code, or as never occurring, per ``EncodeOptions.unmatched``.
@@ -42,6 +44,7 @@ from .expression import MarginalDraw
 from .vocabulary import (
     MARGINAL_CODE,
     UnmatchedPolicy,
+    _value_constrained_codes,
     quantized_value_codes,
     restrict_to_vocabulary,
     vocabulary_matches,
@@ -89,7 +92,8 @@ class EncodeOptions:
             distributed as a uniformly drawn vocabulary code, realized at decode time from an independent
             sample's events), ``"keep"`` (the predicate can never match a generated event), or ``"error"``.
         quantized_values: Whether to resolve value-constrained predicates onto the vocabulary's quantized
-            value-bin codes (``HR//value_[100.0,120.0)``); otherwise the constraint is dropped.
+            value-bin codes (``HR//value_[100.0,120.0)``) that overlap the constraint (a matched code the
+            vocabulary holds without bins is read as its bare code); otherwise the constraint is dropped.
         terminal_codes: Codes at which a trajectory ends; ``None`` takes the model's declaration.
         generated_horizon_days: How far the runner generates, when known: a purely temporal task whose reach
             fits inside it needs nothing from the horizon. Without it, such a task is taken to be generated
@@ -242,6 +246,38 @@ def analyze(
         - conditions are KEPT: trajectories failing a criterion are rejected at decode time rather than the
           criterion being dropped
         - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
+
+        What the labeler reads for a value-constrained predicate: the value bins overlapping the constraint;
+        the bare code, the constraint dropped, for a code the vocabulary holds without bins; and, for a
+        predicate the vocabulary cannot express at all under ``unmatched="keep"``, the original code *and*
+        constraint (so that it matches no emitted event, as the never-occurs reading says):
+
+        >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
+        >>> def labeler_predicate(label_pred, vocabulary, **options):
+        ...     cfg = TaskExtractorConfig(
+        ...         predicates={"admission": PlainPredicateConfig("ICU_ADMISSION"), "label": label_pred},
+        ...         trigger=EventConfig("admission"),
+        ...         windows={
+        ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...             "target": WindowConfig("input.end", "start + 30d", False, True, label="label"),
+        ...         },
+        ...     )
+        ...     model = ModelSpec(Path("."), {"vocabulary": vocabulary})
+        ...     analysis = analyze(cfg, model, EncodeOptions(**options))
+        ...     predicate = analysis.normalized.plain_predicates["label"]
+        ...     assumptions = sorted(map(str, analysis.assumptions))
+        ...     print(predicate.code, predicate.value_min, predicate.value_min_inclusive, assumptions)
+        >>> hr_above_100 = PlainPredicateConfig("HR", value_min=100)
+        >>> labeler_predicate(hr_above_100, ["HR//value_[-inf,100.0)", "HR//value_[100.0,inf)"])
+        HR//value_[100.0,inf) None None ['value_bins']
+        >>> labeler_predicate(hr_above_100, ["HR//value_[-inf,100.0]", "HR//value_(100.0,inf)"])
+        HR//value_(100.0,inf) None None []
+        >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "HR"])
+        HR None None ['value_bins']
+        >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"], unmatched="keep")
+        HR 100 None ['never_occurs']
+        >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"])
+        _MARGINAL_label None None ['marginal_mixture']
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
@@ -271,16 +307,25 @@ def analyze(
         valued = original.value_min is not None or original.value_max is not None
         resolved: set[str] = set(matches.get(name, []))
         if valued and options.quantized_values:
-            resolved = set(quantized_value_codes(original, vocabulary, partial="include"))
+            # per matched code: the bins overlapping the constraint, or the bare code of a code without bins
+            resolved = set(_value_constrained_codes(original, vocabulary))
+            include = set(quantized_value_codes(original, vocabulary, partial="include"))
             exclude = set(quantized_value_codes(original, vocabulary, partial="exclude"))
-            if resolved and resolved != exclude:
+            bare = sorted(resolved - include)
+            if include != exclude:
                 assumptions.add(Assumption.VALUE_BINS)
                 notes.append(
                     f"value quantization: predicate '{name}' resolved onto quantized value-bin codes; bins "
-                    "partly overlapping the constraint are included (a weakening)"
+                    "partly satisfying the constraint are included (a weakening)"
                 )
-            elif resolved:
+            elif include:
                 notes.append(f"value quantization: predicate '{name}' resolved exactly onto value-bin codes")
+            if bare:
+                assumptions.add(Assumption.VALUE_BINS)
+                notes.append(
+                    f"value constraint of predicate '{name}' dropped on {bare}, which the vocabulary holds "
+                    "without value-bin codes: every such event counts (a weakening)"
+                )
         elif valued and resolved:
             assumptions.add(Assumption.VALUE_BINS)
             notes.append(
@@ -372,9 +417,7 @@ def required_assumptions(
         >>> sorted(map(str, required_assumptions(sample_ACES_cfg, sample_model)))
         ['horizon']
 
-        A fixed-duration window over vocabulary codes needs nothing; a value constraint on a bin edge is
-        exact, one inside a bin is a weakening; a predicate outside the vocabulary is a mixture (or never
-        occurs, per the options):
+        A fixed-duration window over vocabulary codes needs nothing:
 
         >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
         >>> def task(label_pred, horizon="start + 30d"):
@@ -388,11 +431,41 @@ def required_assumptions(
         ...     )
         >>> required_assumptions(task(PlainPredicateConfig("MEDS_DEATH")), sample_model)
         frozenset()
-        >>> required_assumptions(task(PlainPredicateConfig("HR", value_min=100)), sample_model)
+
+        A value constraint is read as ACES reads it (a bound is inclusive only when its flag says so) against
+        each value bin's own brackets. It is exact when every bin it overlaps lies inside it: ``>= 100`` over
+        the sample vocabulary's ``[100.0,inf)``. It is a weakening when a bin only partly satisfies it:
+        ``> 100`` (the default flag) against ``[100.0,inf)``, which holds 100; a bound inside a bin; and
+        ``<= 60``, which ``[60.0,100.0)`` satisfies only at 60:
+
+        >>> ge_100 = task(PlainPredicateConfig("HR", value_min=100, value_min_inclusive=True))
+        >>> required_assumptions(ge_100, sample_model)
         frozenset()
-        >>> inside = task(PlainPredicateConfig("HR", value_min=110))
-        >>> sorted(map(str, required_assumptions(inside, sample_model)))
+        >>> for label in (
+        ...     PlainPredicateConfig("HR", value_min=100),
+        ...     PlainPredicateConfig("HR", value_min=110),
+        ...     PlainPredicateConfig("HR", value_max=60, value_max_inclusive=True),
+        ... ):
+        ...     print(sorted(map(str, required_assumptions(task(label), sample_model))))
         ['value_bins']
+        ['value_bins']
+        ['value_bins']
+
+        A value constraint on a code the vocabulary holds without value bins is read on the bare code, the
+        constraint dropped (a weakening): the code is not out of vocabulary, whatever the policy says about
+        codes that are:
+
+        >>> bare_hr = ModelSpec(Path("."), {"vocabulary": ["ICU_ADMISSION", "MEDS_DEATH", "HR"]})
+        >>> high_hr = task(PlainPredicateConfig("HR", value_min=100))
+        >>> for policy in ("marginal", "keep", "error"):
+        ...     needed = required_assumptions(high_hr, bare_hr, EncodeOptions(unmatched=policy))
+        ...     print(policy, sorted(map(str, needed)))
+        marginal ['value_bins']
+        keep ['value_bins']
+        error ['value_bins']
+
+        A predicate outside the vocabulary is a mixture (or never occurs, per the options):
+
         >>> sorted(map(str, required_assumptions(task(PlainPredicateConfig("LAB//X")), sample_model)))
         ['marginal_mixture']
         >>> oov = task(PlainPredicateConfig("LAB//X"))
