@@ -380,8 +380,12 @@ def analyze(
         The analysis.
 
     Raises:
-        ValueError: If the task is not guaranteeably future-only, or ``unmatched="error"`` and a predicate the
-            labeler uses matches no vocabulary code.
+        ValueError: If the task is not guaranteeably future-only; if a predicate the labeler uses is
+            static, or matches on other columns than the code and the numeric value (a sampled future carries
+            neither); if a predicate the labeler uses is decoded as a marginal but the model declares an empty
+            vocabulary to draw its stand-in code from; or, under ``unmatched="error"``, if a predicate the
+            labeler uses matches no vocabulary code, or is an ``any`` list with members outside the
+            vocabulary.
 
     Examples:
         >>> analysis = analyze(sample_ACES_cfg, sample_model)
@@ -749,6 +753,10 @@ def required_assumptions(
     Returns:
         The set of :class:`Assumption` the task needs; empty when it is natively expressible.
 
+    Raises:
+        ValueError: In the cases :func:`analyze` lists (a task that is not future-only, or one whose labeler
+            uses a predicate the options or a sampled future cannot read).
+
     Examples:
         The sample task ends at the next ICU discharge or death: an event-bounded window, so the generated
         span has to reach it. Everything else is in the vocabulary.
@@ -868,6 +876,10 @@ def is_natively_expressible(
     options: EncodeOptions | None = None,
 ) -> bool:
     """Whether the task is expressible for the model under (at most) the given assumptions.
+
+    Raises:
+        ValueError: In the cases :func:`analyze` lists (a task that is not future-only, or one whose labeler
+            uses a predicate the options or a sampled future cannot read).
 
     Examples:
         >>> is_natively_expressible(sample_ACES_cfg, sample_model)

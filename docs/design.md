@@ -149,8 +149,10 @@ contradict each other is encoded too: normalization can merge them into one crit
 every row abstains without ACES being run on it. The only encode-time rejections are tasks that are not
 guaranteeably future-only; a predicate the labeler uses that a sampled future cannot carry (a static
 predicate, or one matching on columns other than the code and the numeric value; unused, such a predicate is
-left out of the labeler, the index having applied any cohort selection it makes); and, under
-`unmatched="error"`, a predicate the labeler uses (not, say, the trigger) outside the vocabulary.
+left out of the labeler, the index having applied any cohort selection it makes); a marginal predicate for a
+model that declares an empty vocabulary (there is no code to draw its stand-in from); and, under
+`unmatched="error"`, a predicate the labeler uses (not, say, the trigger) outside the vocabulary, or an `any`
+list it uses with members outside it. `encode`'s and `analyze`'s docstrings list the same cases.
 
 ### Death
 
@@ -193,3 +195,5 @@ contributes only its samples.
     inclusivity) is their longest fixed-duration path, and futures cut there label as whole ones do.
 - `tests/test_bundle_contract.py`: the bundle `infer` writes and `decode_bundle` reads (index dtypes, shared
     multi-task bundles, the README's bundle table).
+- `tests/test_docs.py`: the docs pages are collected, and every encode-time rejection raises and is named
+    in the docstrings of what raises it.

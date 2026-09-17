@@ -251,7 +251,8 @@ every option.
 - `tests/test_bundle_contract.py` checks what `infer` writes against what `decode_bundle` reads: index time
     units and time zones, a shared multi-task bundle decoded task by task, and this README's bundle table.
 - Doctests in the package's modules, this README, and `docs/` run with the suite (`uv run pytest`);
-    `tests/test_docs.py` checks that the docs pages are collected.
+    `tests/test_docs.py` checks that the docs pages are collected and that every encode-time rejection is
+    named in the `Raises` sections of the functions that raise it.
 
 ## Repository management
 
