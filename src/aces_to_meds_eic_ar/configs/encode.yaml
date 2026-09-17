@@ -16,7 +16,7 @@ options:
   marginal_draws: 8 # Code draws per trajectory sample for marginal (OOV) predicates: labeling-time only.
   event_bound_budget_days: 30.0 # Days budgeted per event-bounded hop in the advisory horizon.
   unmatched: marginal # OOV predicates: marginal (IID with the vocabulary) | keep (never occurs) | error.
-  quantized_values: true # Map value-constrained predicates onto quantized value-bin codes.
+  quantized_values: true # Resolve predicates onto the quantized value-bin codes of the codes they match.
   terminal_codes: null # Codes at which a trajectory ends; null takes the model's declaration (MEDS_DEATH).
   generated_horizon_days: null # How far the runner generates, when known (names the horizon assumption).
 

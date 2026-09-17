@@ -6,6 +6,10 @@ resolves value constraints onto quantized value-bin codes (or drops them), and r
 nothing with a designated *marginal* sentinel code that the decoder reads as "behaves like a uniformly drawn
 in-vocabulary code".
 
+A *quantized* vocabulary, where a tokenizer folds a code's numeric value into the code itself
+(``HR//value_[60.0,100.0)``), is read instead with ``quantized_codes``: a predicate resolves onto the bins of
+the codes it matches rather than onto bare codes the vocabulary may not contain at all.
+
 This used to live in ``aces_relaxations`` and moved here when that package was trimmed to model-agnostic
 structure for its public release: which codes a model can express is a property of the model, not of ACES.
 """
@@ -47,6 +51,15 @@ def matching_codes(predicate: PlainPredicateConfig, vocabulary: Iterable[str]) -
         Traceback (most recent call last):
             ...
         ValueError: Unsupported code specification: {'all': ['ICD9//400']}.
+
+    This is literal code matching: a vocabulary that bins a code's values into codes of their own is not
+    read as such, so an exact code matches its bare token alone and nothing if the vocabulary has no bare
+    token for it (``quantized_codes`` is the reading that resolves a predicate onto the bins):
+
+        >>> matching_codes(PlainPredicateConfig("HR"), ["HR", "HR//value_[60.0,inf)"])
+        ['HR']
+        >>> matching_codes(PlainPredicateConfig("HR"), ["HR//value_[60.0,inf)"])
+        []
     """
     vocabulary = set(vocabulary)
     match predicate.code:
@@ -312,33 +325,105 @@ def quantized_value_codes(
     return sorted(out)
 
 
-def _value_constrained_codes(predicate: PlainPredicateConfig, vocabulary: list[str]) -> list[str]:
-    """Resolves a value-constrained predicate per matched code: overlapping bins, else the bare code.
+def quantized_codes(predicate: PlainPredicateConfig, vocabulary: Iterable[str]) -> list[str]:
+    r"""Returns the codes a plain predicate resolves onto in a quantized (value-binned) vocabulary.
+
+    An everything-is-code tokenizer joins a code with a bin of its numeric value into one code, named like
+    ``HR//value_[102.6,105.1)``, and need not keep a bare token for the code itself. Resolution is per
+    matched code:
+
+    - A predicate with **no value constraint** takes every value-bin code of every code it matches, plus any
+      bare code it matches. A code's bins partition that code's events, so "any ``HR`` event" is exactly "an
+      ``HR`` event in one of ``HR``'s bins", together with an ``HR`` event carrying no binned value — what
+      the bare token stands for, and which ACES's unconstrained predicate accepts (its expression is the code
+      test alone, true even when ``numeric_value`` is null). This reading is exact: no assumption is made.
+    - A predicate **with** a value constraint takes the bins of a matched code that overlap the constraint
+      (``quantized_value_codes``; a bin only partly inside is included, a weakening), and not that code's
+      bare token, whose events carry no value the constraint can hold on — ACES's expression is null, not
+      true, for a null ``numeric_value``. A matched code with no bins at all contributes its bare code with
+      the constraint dropped (also a weakening).
+
+    Args:
+        predicate: The plain predicate.
+        vocabulary: The codes the model can express.
+
+    Returns:
+        The matching codes, sorted. Empty if the predicate matches no code at all, or if a value constraint
+        excludes every bin of every code it matches.
 
     Examples:
         >>> vocab = ["HR", "HR//value_[-inf,100.0)", "HR//value_[100.0,inf)", "HRV", "SBP"]
-        >>> _value_constrained_codes(PlainPredicateConfig(code={"regex": "^HR"}, value_min=100), vocab)
+
+    An unconstrained predicate takes ``HR``'s bins and its bare token, and matches ``HR``'s events even when
+    the vocabulary keeps no bare token (what a real tokenizer's vocabulary looks like):
+
+        >>> quantized_codes(PlainPredicateConfig("HR"), vocab)
+        ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)']
+        >>> quantized_codes(PlainPredicateConfig("HR"), [c for c in vocab if c != "HR"])
+        ['HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)']
+
+    A ``regex`` or ``any`` predicate spanning a binned and an unbinned code takes the bins of the one and
+    the bare code of the other:
+
+        >>> quantized_codes(PlainPredicateConfig(code={"regex": "^HR"}), vocab)
+        ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)', 'HRV']
+        >>> quantized_codes(PlainPredicateConfig(code={"any": ["HR", "SBP"]}), vocab)
+        ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)', 'SBP']
+
+    A value constraint restricts a binned code to its overlapping bins and drops its bare token, while an
+    unbinned code keeps its bare token with the constraint dropped:
+
+        >>> quantized_codes(PlainPredicateConfig(code={"regex": "^HR"}, value_min=100), vocab)
         ['HR//value_[100.0,inf)', 'HRV']
-        >>> _value_constrained_codes(PlainPredicateConfig("DBP", value_min=100), vocab)
+        >>> quantized_codes(PlainPredicateConfig("DBP", value_min=100), vocab)
+        []
+        >>> quantized_codes(PlainPredicateConfig("HR", value_min=200), ["HR//value_[0.0,100.0)"])
         []
     """
+    vocabulary = list(vocabulary)
     bins = _value_bins(vocabulary)
     base = PlainPredicateConfig(predicate.code)
-    binned = set(matching_codes(base, bins))
-    bare_vocabulary = [c for c in vocabulary if not VALUE_BIN.match(c)]
-    bare = [c for c in matching_codes(base, bare_vocabulary) if c not in binned]
-    return sorted(quantized_value_codes(predicate, vocabulary) + bare)
+    binned = matching_codes(base, bins)
+    bare = matching_codes(base, [c for c in vocabulary if not VALUE_BIN.match(c)])
+    if predicate.value_min is None and predicate.value_max is None:
+        return sorted([code for b in binned for code, _ in bins[b]] + bare)
+    unbinned_bare = [c for c in bare if c not in set(binned)]
+    return sorted(quantized_value_codes(predicate, vocabulary) + unbinned_bare)
 
 
-def vocabulary_matches(task_cfg: TaskExtractorConfig, vocabulary: Iterable[str]) -> dict[str, list[str]]:
+def vocabulary_matches(
+    task_cfg: TaskExtractorConfig, vocabulary: Iterable[str], quantized_values: bool = False
+) -> dict[str, list[str]]:
     """Returns, for each plain predicate, the vocabulary codes it matches.
+
+    Args:
+        task_cfg: The task configuration.
+        vocabulary: The codes the model can express.
+        quantized_values: Whether to read the vocabulary as quantized, resolving each predicate onto value-bin
+            codes with ``quantized_codes`` — the same resolution ``restrict_to_vocabulary`` rewrites with, so
+            that a caller deciding "does this predicate match anything the model can emit" answers the
+            question the rewriter answers.
+
+    Returns:
+        The matching codes per predicate name, sorted. A predicate whose list is empty matches nothing the
+        model can emit.
 
     Examples:
         >>> vocabulary_matches(sample_ACES_cfg, ["ICU_ADMISSION", "MEDS_DEATH", "LAB//A"])
         {'icu_admission': ['ICU_ADMISSION'], 'icu_discharge': [], 'death': ['MEDS_DEATH']}
+
+    A vocabulary that bins a code's values without keeping a bare token for it matches that code only under
+    the quantized reading:
+
+        >>> binned = ["ICU_ADMISSION//value_[0.0,inf)", "MEDS_DEATH"]
+        >>> vocabulary_matches(sample_ACES_cfg, binned)["icu_admission"]
+        []
+        >>> vocabulary_matches(sample_ACES_cfg, binned, quantized_values=True)["icu_admission"]
+        ['ICU_ADMISSION//value_[0.0,inf)']
     """
-    vocabulary = set(vocabulary)
-    return {name: matching_codes(pred, vocabulary) for name, pred in task_cfg.plain_predicates.items()}
+    vocabulary = list(vocabulary)
+    resolve = quantized_codes if quantized_values else matching_codes
+    return {name: resolve(pred, vocabulary) for name, pred in task_cfg.plain_predicates.items()}
 
 
 def restrict_to_vocabulary(
@@ -364,14 +449,15 @@ def restrict_to_vocabulary(
         marginal_code: The sentinel code standing in for unmatched predicates.
         drop_value_constraints: Whether to drop ``value_min`` / ``value_max`` bounds of the predicates this
             rewrites (a weakening). If ``False``, predicates with value bounds raise.
-        quantized_values: Whether to resolve value-constrained predicates onto the vocabulary's quantized
-            value-bin codes (see ``quantized_value_codes``, with bins partly overlapping the constraint
-            included) instead of dropping the constraint. Resolution is per matched code: a code with
-            value-bin codes contributes the bins overlapping the constraint (not its bare code, whose events
-            carry no binned value), and a code without any contributes its bare code, the constraint dropped
-            (a weakening). A predicate resolved this way carries no value constraint; one that resolves to
-            nothing (no matching code, or bins none of which overlap its constraint) is handled per
-            ``unmatched``.
+        quantized_values: Whether to read the vocabulary as quantized, resolving *every* predicate onto its
+            value-bin codes with ``quantized_codes`` instead of dropping value constraints. Resolution is per
+            matched code: a value-constrained predicate takes the bins overlapping its constraint (bins partly
+            overlapping it included, a weakening) and not that code's bare token, while an unconstrained
+            predicate takes all of the code's bins and its bare token, which is exact — a code's bins
+            partition that code's events. A matched code with no bins contributes its bare code, a value
+            constraint on it dropped (a weakening). A predicate resolved this way carries no value
+            constraint; one that resolves to nothing (no matching code, or bins none of which overlap its
+            constraint) is handled per ``unmatched``.
 
     Returns:
         The modified configuration.
@@ -444,14 +530,35 @@ def restrict_to_vocabulary(
         >>> glucose(cfg).code, glucose(cfg).value_min
         ('LAB//GLUCOSE', None)
 
-    Resolution is per matched code: bins for a code that has them (never its bare code), the bare code for one
-    that has none:
+    Resolution is per matched code: for a value-constrained predicate, bins for a code that has them (never
+    its bare code), the bare code for one that has none:
 
         >>> cfg = make_cfg()
         >>> glucose(cfg).code = {"regex": "^LAB//"}
         >>> cfg = restrict_to_vocabulary(cfg, [*binned, "LAB//GLUCOSE", "LAB//K"], quantized_values=True)
         >>> glucose(cfg).code, glucose(cfg).value_min
         ({'any': ['LAB//GLUCOSE//value_[200.0,inf)', 'LAB//K']}, None)
+
+    An *unconstrained* predicate is resolved too, onto every bin of every code it matches plus any bare code:
+    a code's bins partition that code's events, so "any glucose measurement" is exactly "a glucose
+    measurement in one of glucose's bins". This is exact, not a weakening. Left to plain code matching it
+    would find nothing in a vocabulary that bins a code without keeping a bare token for it — what a real
+    tokenizer produces — and be read as out of vocabulary:
+
+        >>> def unconstrained_cfg():
+        ...     cfg = make_cfg()
+        ...     glucose(cfg).value_min = None
+        ...     return cfg
+        >>> glucose(restrict_to_vocabulary(unconstrained_cfg(), binned, quantized_values=True)).code
+        {'any': ['LAB//GLUCOSE//value_[0.0,200.0)', 'LAB//GLUCOSE//value_[200.0,inf)']}
+        >>> glucose(restrict_to_vocabulary(unconstrained_cfg(), binned)).code
+        '_MARGINAL_'
+
+    A bare token in the vocabulary joins the bins, since its events are events of the code too:
+
+        >>> with_bare = [*binned, "LAB//GLUCOSE"]
+        >>> glucose(restrict_to_vocabulary(unconstrained_cfg(), with_bare, quantized_values=True)).code
+        {'any': ['LAB//GLUCOSE', 'LAB//GLUCOSE//value_[0.0,200.0)', 'LAB//GLUCOSE//value_[200.0,inf)']}
 
     A predicate matching nothing keeps its code *and* its value constraint under ``unmatched="keep"``, so it
     still matches no event the model emits; under ``"marginal"`` it becomes the sentinel. That includes a code
@@ -483,14 +590,12 @@ def restrict_to_vocabulary(
         )
 
     vocabulary = list(vocabulary)
-    matches = vocabulary_matches(task_cfg, vocabulary)
+    matches = vocabulary_matches(task_cfg, vocabulary, quantized_values=quantized_values)
 
     with_values = [
         n for n, p in task_cfg.plain_predicates.items() if p.value_min is not None or p.value_max is not None
     ]
     if quantized_values:
-        for name in with_values:
-            matches[name] = _value_constrained_codes(task_cfg.plain_predicates[name], vocabulary)
         drop_value_constraints = True
     if with_values and not drop_value_constraints:
         raise ValueError(f"Predicates have value constraints, which cannot be expressed: {with_values}.")

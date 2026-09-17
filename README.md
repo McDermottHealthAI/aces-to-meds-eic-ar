@@ -109,7 +109,12 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     inclusive only when its `value_min_inclusive` / `value_max_inclusive` flag is set, so `value_min=100`
     means `> 100`) and each bin with its own brackets: the reading is exact when every overlapping bin lies
     inside the constraint. A matched code the vocabulary holds without value bins is read as its bare code,
-    the constraint dropped (`VALUE_BINS`), never as out of vocabulary;
+    the constraint dropped (`VALUE_BINS`), never as out of vocabulary. A predicate with *no* value constraint
+    resolves onto every value bin of every code it matches (`quantized_codes`), which is exact and needs no
+    assumption: a code's bins partition that code's events, so "an `HR` event" is "an `HR` event in one of
+    `HR`'s bins". A vocabulary that bins a code without keeping a bare token for it — what a real tokenizer
+    produces — therefore does not put that code out of vocabulary, and the classifier (`vocabulary_matches`,
+    `required_assumptions`) reads the vocabulary exactly as the rewriter does;
 - a predicate matching no emittable code is, by default, decoded as a **marginal**: at decode time each
     trajectory sample is labeled under `marginal_draws` independent code draws, drawn per row; for each draw,
     the drawn code's events are taken from an **independent sample of the same row** (another trajectory file
@@ -245,8 +250,12 @@ every option.
     enough), codes are drawn per row, events at the recipient's death are kept, a partly matched `any` list
     keeps its missing members, and an out-of-vocabulary code is one process wherever it appears, whatever the
     value constraints on it (which its stand-in drops, `keep` aside).
+- `tests/test_value_bins.py` pins, on hand-built samples, the same question for a code the vocabulary holds
+    only as value bins: the predicates on it stay one process (a `LAB` below 3 is a `LAB`), a predicate on it
+    is natively expressible, and it is no member missing from an `any` list.
 - `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
-    expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions).
+    expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions),
+    and that an unconstrained predicate resolves onto every bin of every code it matches.
 - `tests/test_generation_horizon.py` checks, for tasks that look back to guaranteed prior events with every
     inclusivity, that the reported reach is the longest fixed-duration path and that futures cut there are
     labeled as whole futures are.

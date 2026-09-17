@@ -23,8 +23,9 @@ converter's assumptions are all about what a sample cannot say:
 
 For example, over a vocabulary with two heart-rate bins split at 100: a death label needs nothing; a label
 `HR >= 100` is exact on the bin `[100.0,inf)`, while `HR > 100` (ACES's reading when `value_min_inclusive` is
-unset) is a weakening, as that bin holds 100; a code outside the vocabulary is a marginal mixture; and a
-30-day window over a 20-day generated span needs the horizon:
+unset) is a weakening, as that bin holds 100; a label on `HR` itself is exact on the two bins together, which
+partition `HR`'s events, although the vocabulary keeps no bare `HR` token; a code outside the vocabulary is a
+marginal mixture; and a 30-day window over a 20-day generated span needs the horizon:
 
 ```pycon
 >>> from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
@@ -44,12 +45,14 @@ unset) is a weakening, as that bin holds 100; a code outside the vocabulary is a
 ...     PlainPredicateConfig("MEDS_DEATH"),
 ...     PlainPredicateConfig("HR", value_min=100, value_min_inclusive=True),
 ...     PlainPredicateConfig("HR", value_min=100),
+...     PlainPredicateConfig("HR"),
 ...     PlainPredicateConfig("HOSPICE"),
 ... ):
 ...     print(sorted(map(str, required_assumptions(task(label), model, generated_horizon_days=30.0))))
 []
 []
 ['value_bins']
+[]
 ['marginal_mixture']
 >>> death = task(PlainPredicateConfig("MEDS_DEATH"))
 >>> sorted(map(str, required_assumptions(death, model, generated_horizon_days=20.0)))

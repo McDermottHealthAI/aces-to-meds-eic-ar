@@ -14,6 +14,13 @@ constraint's bounds and their float neighbours when they lie in the bin. ACES's
 - under ``partial="exclude"`` a bin is returned iff every sampled value satisfies the predicate;
 - under ``partial="include"`` a bin is returned iff some value in it satisfies the predicate, decided
   analytically with interval arithmetic and cross-checked against the samples.
+
+A second property covers the *unconstrained* predicates that :func:`~aces_to_meds_eic_ar.quantized_codes`
+resolves for the same vocabularies: a predicate with no value constraint must match every bin of every code
+it matches, plus those codes' bare tokens, because a code's bins partition that code's events. It is
+cross-checked the same way: a token is returned iff ACES's predicate holds on every event that token stands
+for — for a bare token, an event whose ``numeric_value`` is null, which an unconstrained predicate accepts
+(ACES yields ``True``) and a value-constrained one does not (ACES yields null).
 """
 
 import math
@@ -25,7 +32,7 @@ from aces.config import PlainPredicateConfig
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
-from aces_to_meds_eic_ar import quantized_value_codes
+from aces_to_meds_eic_ar import quantized_codes, quantized_value_codes
 
 GRID = st.integers(-20, 20).map(lambda i: i / 2)
 FAR = 1e6  # a finite value beyond every grid value, standing in for a point near an infinite end
@@ -144,10 +151,16 @@ def samples(interval: Interval, predicate: PlainPredicateConfig) -> list[float]:
     return sorted(p for p in points if p in interval)
 
 
-def aces_satisfies(predicate: PlainPredicateConfig, values: list[float]) -> list[bool]:
-    """Evaluates ACES's own predicate expression on ``HR`` events with the given values."""
+def aces_satisfies(
+    predicate: PlainPredicateConfig, values: list[float | None], code: str = "HR"
+) -> list[bool | None]:
+    """Evaluates ACES's own predicate expression on events of ``code`` with the given values.
+
+    A null value is allowed: ACES's expression is then null (unknown) for a value-constrained predicate and
+    ``True`` for an unconstrained one whose code matches.
+    """
     frame = pl.DataFrame(
-        {"code": ["HR"] * len(values), "numeric_value": values},
+        {"code": [code] * len(values), "numeric_value": values},
         schema_overrides={"numeric_value": pl.Float64},
     )
     return frame.select(predicate.MEDS_eval_expr().alias("satisfied"))["satisfied"].to_list()
@@ -189,3 +202,67 @@ def test_unconstrained_predicate_matches_no_bin(bins: dict[str, Interval], code)
     """A predicate without a value constraint resolves onto no bin under either policy."""
     for partial in ("include", "exclude"):
         assert quantized_value_codes(PlainPredicateConfig(code), bins, partial=partial) == []
+
+
+# the MEDS codes the drawn vocabularies' tokens stand for, and the extra tokens beyond the ``HR`` tiling:
+# each token maps to the code its events carry and the value bin it denotes (``None`` for a bare token)
+BASE_CODES = ["HR", "SBP", "HRV", "MEDS_DEATH"]
+EXTRA_TOKENS: dict[str, tuple[str, Interval | None]] = {
+    "HR": ("HR", None),
+    "SBP": ("SBP", None),
+    "SBP//value_[0.0,140.0)": ("SBP", Interval(0.0, True, 140.0, False)),
+    "HRV": ("HRV", None),
+    "HRV//value_[0.0,1.0)": ("HRV", Interval(0.0, True, 1.0, False)),
+    "MEDS_DEATH": ("MEDS_DEATH", None),
+}
+UNCONSTRAINED_CODES = [
+    "HR",
+    "MEDS_DEATH",
+    {"regex": "^HR$"},
+    {"regex": "^HR"},
+    {"regex": "^(HR|MEDS_DEATH)$"},
+    {"any": ["HR", "HRV"]},
+    {"any": ["SBP", "XX"]},
+]
+
+
+@st.composite
+def vocabularies(draw) -> dict[str, tuple[str, Interval | None]]:
+    """Draws a vocabulary: an ``HR`` tiling plus a subset of the extra tokens, with what each stands for."""
+    tokens = {code: ("HR", interval) for code, interval in draw(tilings()).items()}
+    for code in draw(st.lists(st.sampled_from(sorted(EXTRA_TOKENS)), unique=True)):
+        tokens[code] = EXTRA_TOKENS[code]
+    return tokens
+
+
+@settings(max_examples=200, deadline=None)
+@given(tokens=vocabularies(), code=st.sampled_from(UNCONSTRAINED_CODES), data=st.data())
+def test_unconstrained_predicate_matches_every_bin_of_its_codes(tokens, code, data):
+    """An unconstrained predicate matches every bin of every code it matches, plus those bare codes."""
+    predicate = PlainPredicateConfig(code)
+    vocabulary = data.draw(st.permutations(sorted(tokens)))
+    resolved = quantized_codes(predicate, vocabulary)
+
+    assert resolved == sorted(resolved)
+    assert set(resolved) <= set(tokens)
+
+    # which MEDS codes the predicate matches is ACES's own question, asked of ACES
+    matched = {c for c in BASE_CODES if aces_satisfies(predicate, [None], code=c) == [True]}
+    event(f"{len(matched)} of {len(BASE_CODES)} codes matched")
+    event("bins only" if not (set(tokens) & set(BASE_CODES)) else "bins and bare codes")
+    assert resolved == sorted(t for t, (base, _) in tokens.items() if base in matched)
+
+    for token, (base, interval) in tokens.items():
+        # the events a token stands for: its bin's values, or any value at all for a bare token
+        values = [None, -FAR, 0.0, FAR] if interval is None else samples(interval, predicate)
+        assert values, f"no sample in non-empty bin {token}"
+        satisfied = aces_satisfies(predicate, values, code=base)
+        assert all(satisfied) == (token in resolved), (token, code, values, satisfied)
+        assert any(satisfied) == (token in resolved), (token, code, values, satisfied)
+
+    # a bare token's events carry no binned value; ACES accepts a null value under an unconstrained
+    # predicate (True) but not under a value constraint (null), which is why bare tokens join the bins
+    # here and not in the value-constrained resolution
+    for base in matched:
+        assert aces_satisfies(PlainPredicateConfig(code), [None], code=base) == [True]
+        assert aces_satisfies(PlainPredicateConfig(code, value_min=0), [None], code=base) == [None]

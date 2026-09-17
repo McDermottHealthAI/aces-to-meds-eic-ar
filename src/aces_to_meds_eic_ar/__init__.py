@@ -66,6 +66,7 @@ from .schema import (
 from .vocabulary import (
     MARGINAL_CODE,
     matching_codes,
+    quantized_codes,
     quantized_value_codes,
     restrict_to_vocabulary,
     vocabulary_matches,
@@ -119,6 +120,7 @@ __all__ = [
     "is_natively_expressible",
     "label_replicates",
     "matching_codes",
+    "quantized_codes",
     "quantized_value_codes",
     "read_inference_stats",
     "referenced_predicates",

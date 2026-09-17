@@ -111,6 +111,16 @@ positives, a criterion forbidding it rejects more trajectories, one requiring it
 bounded by it ends no later — so the decoded probability can move either way. Gaps in a bin tiling (values
 the constraint admits that no bin covers, which the model cannot emit) are not detected.
 
+A predicate with *no* value constraint is resolved onto value bins too, and that one is exact: a code's bins
+partition that code's events, so "an `HR` event" is "an `HR` event in one of `HR`'s bins", together with a
+bare `HR` token where the vocabulary keeps one (ACES's unconstrained predicate is the code test alone, true
+on an event whose `numeric_value` is null, which is why the bare token joins the bins here and is excluded
+under a value constraint). It needs no assumption, and it is what keeps a real tokenizer's vocabulary — which
+bins a code without keeping a bare token for it — from putting that code out of vocabulary and making two
+predicates on one code two independent processes. The rewriter (`restrict_to_vocabulary`) and the classifier
+that decides whether a predicate is in the vocabulary (`vocabulary_matches`, and through it
+`required_assumptions`) resolve with the same function, `quantized_codes`, so they cannot disagree.
+
 ### Assumption 3: out-of-vocabulary predicates (`MARGINAL_MIXTURE`, `NEVER_OCCURS`)
 
 A predicate the model cannot emit (no code, value bin, or bare code of the vocabulary matches it) never
@@ -199,7 +209,10 @@ contributes only its samples.
 - `tests/test_marginals.py`: the marginal splice on hand-built samples (donors covering the row and
     distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
     per out-of-vocabulary code whatever the value constraints on it, which the stand-in drops).
-- `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression.
+- `tests/test_value_bins.py`: one process per code the vocabulary holds only as value bins (a `LAB` below 3
+    is a `LAB`), natively expressible, and no `any` member missing.
+- `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression,
+    constrained and unconstrained.
 - `tests/test_generation_horizon.py`: the reach of tasks that look back to guaranteed prior events (every
     inclusivity) is their longest fixed-duration path, and futures cut there label as whole ones do.
 - `tests/test_bundle_contract.py`: the bundle `infer` writes and `decode_bundle` reads (index dtypes, shared
