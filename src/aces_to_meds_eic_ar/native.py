@@ -310,8 +310,8 @@ def analyze(
         The analysis.
 
     Raises:
-        ValueError: If the task is not guaranteeably future-only, or ``unmatched="error"`` and a predicate
-            matches no vocabulary code.
+        ValueError: If the task is not guaranteeably future-only, or ``unmatched="error"`` and a predicate the
+            labeler uses matches no vocabulary code.
 
     Examples:
         >>> analysis = analyze(sample_ACES_cfg, sample_model)
@@ -401,13 +401,16 @@ def analyze(
     matches: dict[str, list[str]] = {}
     if vocabulary is not None:
         matches = vocabulary_matches(cfg, vocabulary)
+        # "error" refuses only the predicates the labeler uses, which are known after normalizing
+        policy = "keep" if options.unmatched == "error" else options.unmatched
         cfg = restrict_to_vocabulary(
-            cfg, vocabulary, unmatched=options.unmatched, quantized_values=options.quantized_values
+            cfg, vocabulary, unmatched=policy, quantized_values=options.quantized_values
         )
     normalized = normalize(cfg, allow_end_rooted=True)
     referenced = sorted(referenced_predicates(normalized))
 
     marginals: list[MarginalDraw] = []
+    refused: list[str] = []
     for name in referenced:
         original = task_cfg.plain_predicates.get(name)
         if original is None or vocabulary is None:
@@ -442,6 +445,9 @@ def analyze(
             )
         if resolved:
             continue
+        if options.unmatched == "error":
+            refused.append(name)
+            continue
         assumptions.add(unmatched)
         if normalized.plain_predicates[name].code == MARGINAL_CODE:
             if not vocabulary:
@@ -461,6 +467,8 @@ def analyze(
                 f"vocabulary: predicate '{name}' matches no emittable code; on generated trajectories it can "
                 "never occur (labels behave as if the event never happens)"
             )
+    if refused:
+        raise ValueError(f"Predicates match no vocabulary code: {refused}.")
     for marginal in marginals:
         normalized.plain_predicates[marginal.predicate].code = marginal.sentinel
     unsatisfiable = unsatisfiable_criteria(normalized)
@@ -535,9 +543,9 @@ def required_assumptions(
         A fixed-duration window over vocabulary codes needs nothing:
 
         >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
-        >>> def task(label_pred, horizon="start + 30d"):
+        >>> def task(label_pred, horizon="start + 30d", trigger="ICU_ADMISSION"):
         ...     return TaskExtractorConfig(
-        ...         predicates={"admission": PlainPredicateConfig("ICU_ADMISSION"), "label": label_pred},
+        ...         predicates={"admission": PlainPredicateConfig(trigger), "label": label_pred},
         ...         trigger=EventConfig("admission"),
         ...         windows={
         ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
@@ -591,6 +599,22 @@ def required_assumptions(
             ...
         ValueError: Predicate 'label' is decoded as a marginal, but the model declares an empty vocabulary to
         draw its stand-in code from.
+
+        Only the predicates the labeler uses count, under every policy: an out-of-vocabulary trigger (the
+        index already applied the cohort selection it makes) needs nothing, and ``unmatched="error"`` refuses
+        only a predicate the labeler uses:
+
+        >>> oov_trigger = task(PlainPredicateConfig("MEDS_DEATH"), trigger="NOT_IN_VOCABULARY")
+        >>> for policy in ("marginal", "keep", "error"):
+        ...     options = EncodeOptions(unmatched=policy)
+        ...     print(policy, required_assumptions(oov_trigger, sample_model, options))
+        marginal frozenset()
+        keep frozenset()
+        error frozenset()
+        >>> required_assumptions(oov, sample_model, EncodeOptions(unmatched="error"))
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicates match no vocabulary code: ['label'].
 
         A temporal reach longer than the generated span needs the horizon; one that fits does not:
 

@@ -165,7 +165,8 @@ def encode(
         The encoded task.
 
     Raises:
-        ValueError: If the task is not future-only, or ``unmatched="error"`` and a predicate matches no code.
+        ValueError: If the task is not future-only, or ``unmatched="error"`` and a predicate the labeler uses
+            matches no code.
 
     Examples:
         >>> encoded = encode(sample_ACES_cfg, sample_model)
