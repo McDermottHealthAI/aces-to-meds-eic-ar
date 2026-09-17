@@ -227,8 +227,8 @@ def test_donor_events_at_the_recipients_death_are_kept():
     assert probabilities(score(encode(after_day_4, model, options), oracle)) == {1: 0.0}
 
 
-def lab_task(label: str, criterion: str, constraint: str) -> TaskExtractorConfig:
-    """``label`` within 30 days, with ``criterion`` held to ``constraint`` there; every predicate is ``LAB``.
+def lab_task(label: str, has: dict[str, str]) -> TaskExtractorConfig:
+    """``label`` within 30 days, with the criteria ``has`` held there; every predicate is ``LAB``.
 
     ``lab`` is any ``LAB``, ``high_lab`` a ``LAB`` above 5, and ``low_lab`` a ``LAB`` below 3.
     """
@@ -242,9 +242,7 @@ def lab_task(label: str, criterion: str, constraint: str) -> TaskExtractorConfig
         trigger=EventConfig("trigger_event"),
         windows={
             "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
-            "target": WindowConfig(
-                "input.end", "start + 30d", False, True, {criterion: constraint}, label=label
-            ),
+            "target": WindowConfig("input.end", "start + 30d", False, True, has, label=label),
         },
     )
 
@@ -272,7 +270,7 @@ def test_an_out_of_vocabulary_code_is_one_process_whatever_the_value_constraints
     marginal and two draws, a replicate takes its stand-in from each of the other two samples in turn.
     """
     encoded = encode(
-        lab_task(label, criterion, constraint),
+        lab_task(label, {criterion: constraint}),
         ModelSpec(Path("model"), {"vocabulary": ["A"]}),
         EncodeOptions(marginal_draws=2),
     )
@@ -294,7 +292,7 @@ def test_an_out_of_vocabulary_code_is_one_process_whatever_the_value_constraints
 def test_under_keep_out_of_vocabulary_predicates_keep_their_value_constraints():
     """Under ``unmatched="keep"`` there is no stand-in: each predicate keeps its code and value constraint."""
     encoded = encode(
-        lab_task("high_lab", "low_lab", "(None, 0)"),
+        lab_task("high_lab", {"low_lab": "(None, 0)"}),
         ModelSpec(Path("model"), {"vocabulary": ["A"]}),
         EncodeOptions(unmatched="keep"),
     )
@@ -305,6 +303,34 @@ def test_under_keep_out_of_vocabulary_predicates_keep_their_value_constraints():
     assert (predicates["low_lab"].code, predicates["low_lab"].value_max) == ("LAB", 3)
     oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A"))])
     assert probabilities(score(encoded, oracle)) == {1: 0.0}
+
+
+def test_criteria_that_contradict_each_other_through_one_stand_in_are_reported():
+    """Two criteria on one stand-in process contradict each other, and the encoding says so.
+
+    ``high_lab`` and ``low_lab`` are one process once they stand for ``LAB``, so "at least one" and "none" of
+    it in the same window is a contradiction no count satisfies: every row abstains, and that must be a named
+    consequence of the reading rather than a silent zero. Normalization merges two criteria on *one*
+    predicate, but these are two predicates, so nothing merges them.
+
+    Under ``unmatched="keep"`` the predicates keep their disjoint constraints, count different events, and
+    contradict nothing: a window can hold a ``LAB`` above 5 and no ``LAB`` below 3.
+    """
+    task = lab_task("lab", {"high_lab": "(1, None)", "low_lab": "(None, 0)"})
+    model = ModelSpec(Path("model"), {"vocabulary": ["A"]})
+    encoded = encode(task, model, EncodeOptions(n_samples=2, marginal_draws=2))
+    assert encoded.query.unsatisfiable == ("target_criteria: high_lab, low_lab on _MARGINAL_high_lab (1, 0)",)
+    assert encoded.notes[-1].startswith(
+        "unsatisfiable criteria (the task's criteria contradict each other): target_criteria: high_lab, "
+        "low_lab on _MARGINAL_high_lab (1, 0); no trajectory can be scored"
+    )
+    oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A"))])
+    scores = score(encoded, oracle)
+    assert scores.select("n_valid", "n_positive").row(0) == (0, 0)
+    assert probabilities(scores) == {1: None}
+
+    kept = encode(task, model, EncodeOptions(unmatched="keep"))
+    assert kept.query.unsatisfiable == ()
 
 
 def test_one_out_of_vocabulary_code_under_one_value_constraint_is_one_process():

@@ -165,7 +165,10 @@ Every future-only task is expressible under some subset of the three assumptions
 `None`: the labeler is ACES, and a sample can be labeled with anything ACES accepts. A task whose criteria
 contradict each other is encoded too: normalization can merge them into one criterion no count satisfies
 (which ACES refuses to run; aces-relaxations#24), the query records it (`TrajectoryQuery.unsatisfiable`), and
-every row abstains without ACES being run on it. The only encode-time rejections are tasks that are not
+every row abstains without ACES being run on it. Two criteria of one window on *different* predicates that
+count the same events — what the vocabulary makes of two predicates on one out-of-vocabulary code, or on one
+code's value bins — contradict each other the same way, and nothing merges them, so they are detected per
+(window, counted events) as well as per predicate name. The only encode-time rejections are tasks that are not
 guaranteeably future-only; a predicate the labeler uses that a sampled future cannot carry (a static
 predicate, or one matching on columns other than the code and the numeric value; unused, such a predicate is
 left out of the labeler, the index having applied any cohort selection it makes); a marginal predicate for a
@@ -208,7 +211,8 @@ contributes only its samples.
     at encode, and their future-only twins encode.
 - `tests/test_marginals.py`: the marginal splice on hand-built samples (donors covering the row and
     distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
-    per out-of-vocabulary code whatever the value constraints on it, which the stand-in drops).
+    per out-of-vocabulary code whatever the value constraints on it, which the stand-in drops, and two
+    criteria on that one process contradicting each other).
 - `tests/test_value_bins.py`: one process per code the vocabulary holds only as value bins (a `LAB` below 3
     is a `LAB`), natively expressible, and no `any` member missing.
 - `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression,

@@ -20,6 +20,7 @@ before extraction and ACES runs once per chunk of replicates rather than once pe
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import polars as pl
@@ -143,16 +144,68 @@ def restrict_windows(
     )
 
 
-def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
-    """The criteria of a configuration that no count satisfies (a lower bound above the upper bound).
+def counted_events(
+    predicate: PlainPredicateConfig | DerivedPredicateConfig | None,
+) -> tuple[Any, ...] | None:
+    """What a plain predicate counts, as a comparable key: equal keys count the very same events.
 
-    ACES refuses to run a configuration with such a criterion rather than extracting nothing, and
-    normalization can produce one by merging two contradictory criteria over the same window.
+    The key is the code specification together with the value constraint ACES reads with it. Anything else
+    (a derived predicate, or a column ACES holds itself, such as ``_ANY_EVENT``) has no key.
+
+    Examples:
+        >>> lab = PlainPredicateConfig("LAB")
+        >>> counted_events(lab) == counted_events(PlainPredicateConfig("LAB"))
+        True
+        >>> counted_events(lab) == counted_events(PlainPredicateConfig("LAB", value_min=5))
+        False
+        >>> counted_events(DerivedPredicateConfig("or(a, b)")) is None
+        True
+    """
+    if not isinstance(predicate, PlainPredicateConfig):
+        return None
+    code = predicate.code if isinstance(predicate.code, str) else json.dumps(predicate.code, sort_keys=True)
+    return (
+        code,
+        predicate.value_min,
+        predicate.value_max,
+        bool(predicate.value_min_inclusive),
+        bool(predicate.value_max_inclusive),
+        predicate.static,
+        json.dumps(predicate.other_cols or {}, sort_keys=True),
+    )
+
+
+def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
+    """The criteria of a configuration that no count satisfies, one at a time and two at a time.
+
+    A criterion is unsatisfiable on its own when its lower bound is above its upper bound. Two criteria of one
+    window are unsatisfiable together when their predicates count the very same events
+    (:func:`counted_events`: one code specification under one value constraint) and one's lower bound is above
+    the other's upper bound, since both count the same number.
+
+    ACES refuses to run a configuration holding the first rather than extracting nothing, and normalization
+    produces one by merging two contradictory criteria on *one* predicate over the same window. It cannot
+    merge criteria on two different predicates, so the second arises where the model's vocabulary makes two
+    predicates one: two predicates on one out-of-vocabulary code read one stand-in process, and predicates on
+    one code's value bins resolve onto the same bin codes, their own constraints gone.
 
     Examples:
         >>> from aces_relaxations import normalize
-        >>> cfg = TaskExtractorConfig(
-        ...     predicates={"a": PlainPredicateConfig("A"), "b": PlainPredicateConfig("B")},
+        >>> def cfg(has, **predicates):
+        ...     return TaskExtractorConfig(
+        ...         predicates={"a": PlainPredicateConfig("A"), **predicates},
+        ...         trigger=EventConfig("a"),
+        ...         windows={
+        ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...             "w0": WindowConfig("input.end", "start + 1d", False, True, has, label="a"),
+        ...         },
+        ...     )
+
+        Two criteria on one predicate are merged by normalization into an inverted one:
+
+        >>> b = {"b": PlainPredicateConfig("B")}
+        >>> split = TaskExtractorConfig(
+        ...     predicates={"a": PlainPredicateConfig("A"), **b},
         ...     trigger=EventConfig("a"),
         ...     windows={
         ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
@@ -160,15 +213,44 @@ def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
         ...         "w1": WindowConfig("input.end", "start + 1d", False, True, {"b": "(None, 0)"}),
         ...     },
         ... )
-        >>> unsatisfiable_criteria(cfg), unsatisfiable_criteria(normalize(cfg))
+        >>> unsatisfiable_criteria(split), unsatisfiable_criteria(normalize(split))
         ((), ('w0__w1: b (1, 0)',))
+
+        Two predicates that count the same events contradict each other under their own names, which no
+        merging reaches. Distinct codes, or the same code under different value constraints, do not:
+
+        >>> both = {"b": PlainPredicateConfig("B"), "b2": PlainPredicateConfig("B")}
+        >>> unsatisfiable_criteria(cfg({"b": "(1, None)", "b2": "(None, 0)"}, **both))
+        ('w0: b, b2 on B (1, 0)',)
+        >>> unsatisfiable_criteria(cfg({"b": "(1, None)", "c": "(None, 0)"}, b=b["b"],
+        ...                            c=PlainPredicateConfig("C")))
+        ()
+        >>> high_low = {"b": PlainPredicateConfig("B", value_min=5), "b2": PlainPredicateConfig("B")}
+        >>> unsatisfiable_criteria(cfg({"b": "(1, None)", "b2": "(None, 0)"}, **high_low))
+        ()
     """
-    return tuple(
-        f"{window}: {predicate} ({lo}, {hi})"
-        for window, config in task_cfg.windows.items()
-        for predicate, (lo, hi) in config.has.items()
-        if lo is not None and hi is not None and hi < lo
-    )
+    out: list[str] = []
+    for window, config in task_cfg.windows.items():
+        inverted = {
+            predicate
+            for predicate, (lo, hi) in config.has.items()
+            if lo is not None and hi is not None and hi < lo
+        }
+        out.extend(f"{window}: {p} ({lo}, {hi})" for p, (lo, hi) in config.has.items() if p in inverted)
+        same: dict[tuple[Any, ...], list[str]] = {}
+        for predicate in config.has:
+            key = counted_events(task_cfg.predicates.get(predicate))
+            if key is not None and predicate not in inverted:
+                same.setdefault(key, []).append(predicate)
+        for key, names in same.items():
+            if len(names) < 2:
+                continue
+            bounds = [config.has[p] for p in names]
+            lo = max((b[0] for b in bounds if b[0] is not None), default=None)
+            hi = min((b[1] for b in bounds if b[1] is not None), default=None)
+            if lo is not None and hi is not None and hi < lo:
+                out.append(f"{window}: {', '.join(sorted(names))} on {key[0]} ({lo}, {hi})")
+    return tuple(out)
 
 
 def normalize_events(events: pl.DataFrame) -> pl.DataFrame:
