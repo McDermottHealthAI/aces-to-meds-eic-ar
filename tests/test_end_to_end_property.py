@@ -11,7 +11,10 @@ encoder with anything else.
 
 The configurations are drawn without regard to what is natively expressible: criteria with counts,
 conjunctions, look-backs, record-end windows, out-of-vocabulary and regex predicates, value constraints, and
-any-event criteria all appear.
+any-event criteria all appear. So that most examples score rows (and the checks on scored rows bite), a window
+carries at most one criterion, half the labels and event bounds are predicates that occur often, and the
+synthetic futures are dense and hold co-timed events; ``event`` reports how many examples score a row, see a
+positive, or abstain.
 """
 
 import os
@@ -36,6 +39,7 @@ from hypothesis import strategies as st
 
 from aces_to_meds_eic_ar import (
     COUNT_COLUMNS,
+    BundleOracle,
     DecodeOptions,
     EncodeOptions,
     ModelSpec,
@@ -43,6 +47,7 @@ from aces_to_meds_eic_ar import (
     decode_bundle,
     encode,
     infer,
+    score,
 )
 
 CODES = ["A", "B", "C", "D", "MEDS_DEATH"]
@@ -50,8 +55,13 @@ VALUE_BINS = ["HR//value_[-inf,60.0)", "HR//value_[60.0,100.0)", "HR//value_[100
 DERIVED = {"A_or_B": "or(A, B)", "A_and_C": "and(A, C)", "AB_and_C": "and(A_or_B, C)"}
 PREDICATES = [*CODES, *DERIVED, "any_ab", "oov", "high_hr"]
 CRITERIA_PREDICATES = [*PREDICATES, "_ANY_EVENT"]
+FREQUENT = ["A", "B", "A_or_B", "any_ab"]
 CONSTRAINTS = ["(None, 0)", "(1, None)", "(2, None)", "(None, 1)", "(1, 2)", "(0, None)"]
 EPOCH = datetime(2020, 1, 1)
+GENERATED_DAYS = 20.0  # how far the synthetic runner generates
+EVENTS_PER_FUTURE = 20  # Poisson mean of a future's events (one more is always there)
+CO_TIMED = 0.3  # chance an event comes with a second code at the same time
+ROW_DROPOUT = 0.05  # chance a sample holds nothing for a row
 
 SETTINGS = settings(
     max_examples=int(os.environ.get("E2E_TEST_EXAMPLES", "60")),
@@ -98,9 +108,10 @@ def task_configs(draw: st.DrawFn) -> TaskExtractorConfig:
     for i in range(draw(st.integers(1, 4))):
         name = f"w{i}"
         parent = draw(st.sampled_from(sorted(slack)))
-        has = {
-            p: draw(st.sampled_from(CONSTRAINTS)) for p in CRITERIA_PREDICATES if draw(st.integers(0, 4)) == 0
-        }
+        # at most one criterion per window: stacked criteria reject nearly every trajectory
+        has = {}
+        if draw(st.integers(0, 3)) == 0:
+            has[draw(st.sampled_from(CRITERIA_PREDICATES))] = draw(st.sampled_from(CONSTRAINTS))
         start_inclusive, end_inclusive = draw(st.booleans()), draw(st.booleans())
         if slack[parent] > 0 and draw(st.integers(0, 3)) == 0:
             back = draw(st.integers(1, slack[parent]))
@@ -116,11 +127,13 @@ def task_configs(draw: st.DrawFn) -> TaskExtractorConfig:
         elif draw(st.integers(0, 9)) == 0:
             end = None
         else:
-            end = f"start -> {draw(st.sampled_from(PREDICATES))}"
+            # half the bounds are frequent predicates too, so that event-bounded windows resolve often enough
+            end = f"start -> {draw(st.sampled_from(FREQUENT if draw(st.booleans()) else PREDICATES))}"
             slack[f"{name}.end"] = 0
         windows[name] = WindowConfig(start, end, start_inclusive, end_inclusive, has=has)
     label_window = draw(st.sampled_from([n for n in windows if n != "input"]))
-    windows[label_window].label = draw(st.sampled_from(PREDICATES))
+    # half the labels are frequent predicates, so that labels are positive often enough to matter
+    windows[label_window].label = draw(st.sampled_from(FREQUENT if draw(st.booleans()) else PREDICATES))
     return config(windows)
 
 
@@ -163,12 +176,14 @@ def arbitrary_task_configs(draw: st.DrawFn) -> TaskExtractorConfig:
 
 @st.composite
 def models(draw: st.DrawFn) -> ModelSpec:
-    """A synthetic model: a random vocabulary (none, or codes and maybe value bins) and terminal codes."""
+    """A synthetic model: a vocabulary (none, or codes, maybe HR bins, maybe a bare HR) and terminal codes."""
     metadata = {}
     if draw(st.integers(0, 5)):
         vocabulary = draw(st.lists(st.sampled_from(CODES), min_size=1, max_size=len(CODES), unique=True))
         if draw(st.booleans()):
             vocabulary.extend(VALUE_BINS)
+        if draw(st.integers(0, 3)) == 0:
+            vocabulary.append("HR")  # a valued code without bins reads as its bare code
         metadata["vocabulary"] = sorted(vocabulary)
         terminal = draw(st.sampled_from([None, [], ["MEDS_DEATH"]]))
         if terminal is not None:
@@ -206,30 +221,40 @@ def indexes(draw: st.DrawFn) -> pl.DataFrame:
     return frame
 
 
-def synthetic_generation(bundle_dir: Path, index: pl.DataFrame, model: ModelSpec, n_samples: int, rng):
+def synthetic_generation(
+    bundle_dir: Path, index: pl.DataFrame, model: ModelSpec, n_samples: int, rng
+) -> dict[tuple[int, datetime], int]:
     """Plays the runner: writes ``n_samples`` random futures per index row as trajectory parquets.
 
-    Events are Poisson over the model's vocabulary (or every code when it has none); a row is left out of a
-    sample now and then, as a runner that emitted nothing for it would; a death ends the future.
+    Events are Poisson over the model's vocabulary (or every code when it has none), each with a chance of a
+    second code at the very same time (so that conjunctions can hold); a row is left out of a sample now and
+    then, as a runner that emitted nothing for it would; a death ends the future.
+
+    Returns:
+        How many samples hold each index row.
     """
     codes = sorted(model.vocabulary) if model.vocabulary else [*CODES, *VALUE_BINS, "HR"]
     (bundle_dir / "trajectories").mkdir()
+    coverage = dict.fromkeys(index.select("subject_id", "prediction_time").iter_rows(), 0)
     for i in range(n_samples):
         rows = []
-        for subject, pt in index.select("subject_id", "prediction_time").iter_rows():
-            if rng.random() < 0.1:
+        for subject, pt in coverage:
+            if rng.random() < ROW_DROPOUT:
                 continue
-            rows.append((subject, pt, pt + timedelta(minutes=1), "NOOP", None))
-            times = np.sort(rng.uniform(0, 60, size=rng.poisson(8)))
+            coverage[(subject, pt)] += 1
+            times = np.sort(rng.uniform(0, GENERATED_DAYS, size=1 + rng.poisson(EVENTS_PER_FUTURE)))
             death = np.inf
             for t in times:
-                code = codes[rng.integers(len(codes))]
-                if t >= death:
+                if t > death:
                     break
-                value = float(rng.uniform(40, 140)) if code.startswith("HR") else None
-                rows.append((subject, pt, pt + timedelta(days=float(t)), code, value))
-                if code in model.terminal_codes:
-                    death = t
+                drawn = [codes[rng.integers(len(codes))]]
+                if rng.random() < CO_TIMED:
+                    drawn.append(codes[rng.integers(len(codes))])
+                for code in drawn:
+                    value = float(rng.uniform(40, 140)) if code.startswith("HR") else None
+                    rows.append((subject, pt, pt + timedelta(days=float(t)), code, value))
+                    if code in model.terminal_codes:
+                        death = t
         pl.DataFrame(
             {
                 "subject_id": [r[0] for r in rows],
@@ -246,42 +271,70 @@ def synthetic_generation(bundle_dir: Path, index: pl.DataFrame, model: ModelSpec
                 "numeric_value": pl.Float64,
             },
         ).write_parquet(bundle_dir / "trajectories" / f"{i}.parquet")
+    return coverage
 
 
 @SETTINGS
 @given(task_configs(), models(), options(), indexes(), st.integers(0, 2**31 - 1))
 def test_future_only_tasks_run_end_to_end(cfg, model, opts, index, seed):
-    """Encode, infer, synthetic generation, decode: one row per index row, none dropped or invented."""
+    """Encode, infer, synthetic generation, decode: one row per index row, none dropped or invented.
+
+    The counts must add up (every sample holding a row is one trajectory, times the code draws with a
+    marginal), a probability must be the scored trajectories' positive fraction, and the query read back from
+    ``query.json`` must decode exactly as the in-memory one.
+    """
     assume(is_future_only(cfg))
     encoded = encode(cfg, model, opts)
     event(f"assumptions: {sorted(map(str, encoded.assumptions)) or 'none'}")
     rng = np.random.default_rng(seed)
+    options = DecodeOptions(seed=seed)
     with tempfile.TemporaryDirectory() as tmp:
         out = infer(encoded, index).write(tmp)
         assert Query.read(out).query == encoded.query
-        synthetic_generation(out, index, model, opts.n_samples, rng)
-        try:
-            predictions = decode_bundle(out, options=DecodeOptions(seed=seed))
-        except ValueError as err:
-            # the only rejection: a row every sample left out has no trajectories at all
-            assert "no trajectories" in str(err), str(err)
+        coverage = synthetic_generation(out, index, model, opts.n_samples, rng)
+        if not all(coverage.values()):
+            # a row every sample left out has no trajectories at all: the only rejection
+            with pytest.raises(ValueError, match="no trajectories"):
+                decode_bundle(out, options=options)
             event("rejected: a row without trajectories")
             return
-    assert predictions.select("subject_id", "prediction_time").equals(
-        index.select("subject_id", "prediction_time")
-    )
+        predictions = decode_bundle(out, options=options)
+        in_memory = score(encoded.query, BundleOracle.of_bundle(out), options)
+    keys = ["subject_id", "prediction_time"]
+    assert predictions.select(keys).equals(index.select(keys))
     assert {*COUNT_COLUMNS, "predicted_boolean_probability", "predicted_boolean_value"} <= set(
         predictions.columns
     )
     if "boolean_value" in index.columns:
         assert predictions["boolean_value"].to_list() == index["boolean_value"].to_list()
+
+    draws = opts.marginal_draws if encoded.query.marginals else 1
+    assert predictions["n_trajectories"].to_list() == [
+        coverage[row] * draws for row in index.select(keys).rows()
+    ]
     p = predictions["predicted_boolean_probability"]
-    n_valid, n_positive = predictions["n_valid"], predictions["n_positive"]
+    n_determinable, n_valid, n_positive = (
+        predictions[c] for c in ("n_determinable", "n_valid", "n_positive")
+    )
     assert ((n_valid > 0) == p.is_not_null()).all()
-    assert (predictions["n_trajectories"] > 0).all()
-    assert (predictions["n_determinable"] >= n_valid).all() and (n_valid >= n_positive).all()
-    finite = p.drop_nulls().to_numpy()
-    assert ((finite >= 0) & (finite <= 1)).all(), finite
+    assert (predictions["n_trajectories"] >= n_determinable).all()
+    assert (n_determinable >= n_valid).all() and (n_valid >= n_positive).all()
+    scored = predictions.filter(pl.col("n_valid") > 0)
+    assert (
+        scored["predicted_boolean_probability"].to_list()
+        == (scored["n_positive"] / scored["n_valid"]).to_list()
+    )
+    assert (scored["predicted_boolean_value"] == (scored["predicted_boolean_probability"] >= 0.5)).all()
+    columns = [*keys, *COUNT_COLUMNS, "predicted_boolean_probability"]
+    assert in_memory.select(columns).sort(keys).equals(predictions.select(columns).sort(keys))
+
+    if scored.height:
+        event("scored: some row")
+    elif n_determinable.sum():
+        event("scored: no row (criteria rejected every determinable trajectory)")
+    else:
+        event("scored: no row (no label window resolved)")
+    event("positive: some trajectory" if n_positive.sum() else "positive: none")
     if p.null_count():
         event("abstained: a row with nothing scored")
 
