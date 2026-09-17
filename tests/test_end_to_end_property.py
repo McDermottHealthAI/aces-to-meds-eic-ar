@@ -4,9 +4,10 @@ For any ACES configuration that is guaranteeably future-only, any synthetic MEDS
 vocabulary, or none, with or without a terminal code), and any index, ``encode -> infer -> (synthetic
 generation) -> decode`` must run and produce exactly one row per index row, in the index's order, with the
 trajectory counts and a probability in ``[0, 1]`` (or an abstention when nothing could be scored), without
-inventing or dropping rows. The query must survive its ``query.json`` round trip. A configuration that is not
-future-only must be rejected by ``encode`` with a ``ValueError``, and no configuration ACES accepts may crash
-the encoder with anything else.
+inventing or dropping rows. The query must survive its ``query.json`` round trip. A configuration built so
+that its label reads before the prediction time must be rejected by ``encode`` with a ``ValueError`` (whatever
+upstream's own check says), its future-only twin must encode, and no configuration ACES accepts may crash the
+encoder with anything else.
 
 The configurations are drawn without regard to what is natively expressible: criteria with counts,
 conjunctions, look-backs, record-end windows, out-of-vocabulary and regex predicates, value constraints, and
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pytest
 from aces.config import (
     DerivedPredicateConfig,
     EventConfig,
@@ -284,18 +286,73 @@ def test_future_only_tasks_run_end_to_end(cfg, model, opts, index, seed):
         event("abstained: a row with nothing scored")
 
 
+PAST_READING = ["label on the input window", "fixed look-back", "prior event", "from the trigger"]
+
+
+@st.composite
+def past_reading_task_configs(draw: st.DrawFn) -> tuple[str, TaskExtractorConfig, TaskExtractorConfig]:
+    """A task whose label window reaches before the prediction time by construction, and its future twin.
+
+    The prediction time ends an input window of 1-3 days after the trigger. The label window is the input
+    window itself; starts a fixed offset before the prediction time that exceeds any forward hop before it;
+    starts at the prior occurrence of a predicate before the prediction time; or starts at the trigger. Either
+    way it can count events before the prediction time, whatever upstream's check says. Criteria on a future
+    window may be added. The twin is the same task with the label window moved to start at the prediction time
+    and run forward, which reads only the future.
+    """
+    kind = draw(st.sampled_from(PAST_READING))
+    days = draw(st.integers(1, 3))
+    label = draw(st.sampled_from(PREDICATES))
+    start_inclusive, end_inclusive = draw(st.booleans()), draw(st.booleans())
+    size = draw(st.integers(1, 7))
+    windows: dict[str, WindowConfig] = {
+        "input": WindowConfig("trigger", f"start + {days}d", False, True, index_timestamp="end")
+    }
+    if draw(st.booleans()):
+        criteria = {
+            p: draw(st.sampled_from(CONSTRAINTS))
+            for p in draw(st.sets(st.sampled_from(PREDICATES), max_size=2))
+        }
+        windows["future"] = WindowConfig("input.end", f"start + {size}d", False, True, has=criteria)
+    twin = dict(windows)
+    twin["target"] = WindowConfig("input.end", f"start + {size}d", False, end_inclusive, label=label)
+    match kind:
+        case "label on the input window":
+            windows["input"] = WindowConfig(
+                "trigger", f"start + {days}d", False, True, index_timestamp="end", label=label
+            )
+        case "fixed look-back":
+            forward = draw(st.integers(0, 3))
+            anchor = "input.end"
+            if forward:
+                windows["gap"] = WindowConfig("input.end", f"start + {forward}d", False, True)
+                anchor = "gap.end"
+            back = forward + draw(st.integers(1, 5))
+            windows["target"] = WindowConfig(
+                f"end - {back}d", anchor, start_inclusive, end_inclusive, label=label
+            )
+        case "prior event":
+            bound = draw(st.sampled_from(PREDICATES))
+            windows["target"] = WindowConfig(
+                f"end <- {bound}", "input.end", start_inclusive, end_inclusive, label=label
+            )
+        case "from the trigger":
+            windows["target"] = WindowConfig(
+                "trigger", f"start + {size}d", start_inclusive, end_inclusive, label=label
+            )
+    return kind, config(windows), config(twin)
+
+
 @SETTINGS
-@given(arbitrary_task_configs())
-def test_tasks_that_are_not_future_only_are_rejected(cfg: TaskExtractorConfig):
-    """A task whose label can depend on data before the prediction time is rejected at encode."""
-    assume(not is_future_only(cfg))
-    model = ModelSpec(Path("model"), metadata={"vocabulary": CODES})
-    try:
+@given(past_reading_task_configs(), models())
+def test_tasks_reading_before_the_prediction_time_are_rejected(case, model: ModelSpec):
+    """A task whose label window reaches before the prediction time is rejected; its future twin encodes."""
+    kind, cfg, twin = case
+    event(kind)
+    with pytest.raises(ValueError, match="future-only"):
         encode(cfg, model)
-    except ValueError as err:
-        assert "future-only" in str(err), str(err)
-        return
-    raise AssertionError("a task that is not future-only was encoded")
+    encoded = encode(twin, model)
+    assert encoded.query.label_windows
 
 
 @SETTINGS

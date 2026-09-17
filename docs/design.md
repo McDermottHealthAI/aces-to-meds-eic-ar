@@ -178,4 +178,5 @@ contributes only its samples.
 - `tests/test_decode_correctness.py`: analytic checks on Poisson worlds (label rates, rejection rates, a
     label-coupled criterion honored natively, abstention, truncation bias, the uniform mixture).
 - `tests/test_end_to_end_property.py`: arbitrary configurations, synthetic models, and indexes run end to
-    end through synthetic trajectories; non-future-only configurations are rejected at encode.
+    end through synthetic trajectories; configurations built to read before the prediction time are rejected
+    at encode, and their future-only twins encode.
