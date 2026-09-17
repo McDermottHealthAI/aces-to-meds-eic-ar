@@ -129,10 +129,12 @@ trajectories.
 
 ### No approximations
 
-Every future-only task is expressible under some subset of the three assumptions, so the encoder never
-returns `None`: the labeler is ACES, and a sample can be labeled with anything ACES accepts. The only
-encode-time rejections are tasks that are not guaranteeably future-only and, under `unmatched="error"`, a
-predicate outside the vocabulary.
+Every future-only task is expressible under some subset of the three assumptions, so the encoder never returns
+`None`: the labeler is ACES, and a sample can be labeled with anything ACES accepts. A task whose criteria
+contradict each other is encoded too: normalization can merge them into one criterion no count satisfies
+(which ACES refuses to run; aces-relaxations#24), the query records it (`TrajectoryQuery.unsatisfiable`), and
+every row abstains without ACES being run on it. The only encode-time rejections are tasks that are not
+guaranteeably future-only and, under `unmatched="error"`, a predicate outside the vocabulary.
 
 ### Death
 

@@ -108,6 +108,34 @@ def restrict_windows(
     )
 
 
+def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
+    """The criteria of a configuration that no count satisfies (a lower bound above the upper bound).
+
+    ACES refuses to run a configuration with such a criterion rather than extracting nothing, and
+    normalization can produce one by merging two contradictory criteria over the same window.
+
+    Examples:
+        >>> from aces_relaxations import normalize
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"a": PlainPredicateConfig("A"), "b": PlainPredicateConfig("B")},
+        ...     trigger=EventConfig("a"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "w0": WindowConfig("input.end", "start + 1d", False, True, {"b": "(1, None)"}, label="a"),
+        ...         "w1": WindowConfig("input.end", "start + 1d", False, True, {"b": "(None, 0)"}),
+        ...     },
+        ... )
+        >>> unsatisfiable_criteria(cfg), unsatisfiable_criteria(normalize(cfg))
+        ((), ('w0__w1: b (1, 0)',))
+    """
+    return tuple(
+        f"{window}: {predicate} ({lo}, {hi})"
+        for window, config in task_cfg.windows.items()
+        for predicate, (lo, hi) in config.has.items()
+        if lo is not None and hi is not None and hi < lo
+    )
+
+
 def normalize_events(events: pl.DataFrame) -> pl.DataFrame:
     """Casts a trajectory frame's columns to what ACES reads: naive microsecond times, float values.
 
@@ -162,7 +190,9 @@ def label_replicates(
 
     Returns:
         One row per anchor with ``determinable`` (the label window resolved), ``scored`` (determinable and
-        every criterion held) and ``label`` (the label; null unless scored), in the anchors' order.
+        every criterion held) and ``label`` (the label; null unless scored), in the anchors' order. A
+        configuration with an unsatisfiable criterion (:func:`unsatisfiable_criteria`) scores nothing, and
+        ACES is not run on it.
 
     Examples:
         >>> from aces_relaxations import normalize
@@ -195,6 +225,23 @@ def label_replicates(
         │ 2          ┆ 2020-01-01 00:00:00 ┆ true         ┆ false  ┆ null  │
         │ 3          ┆ 2020-01-01 00:00:00 ┆ false        ┆ false  ┆ null  │
         └────────────┴─────────────────────┴──────────────┴────────┴───────┘
+
+    With an unsatisfiable criterion outside the label branch, nothing is scored but determinability is still
+    read:
+
+        >>> normalized.windows["gap_criteria"].has["icu_admission"] = (1, 0)
+        >>> label_replicates(normalized, label_windows, events, anchors).select("determinable", "scored")
+        shape: (4, 2)
+        ┌──────────────┬────────┐
+        │ determinable ┆ scored │
+        │ ---          ┆ ---    │
+        │ bool         ┆ bool   │
+        ╞══════════════╪════════╡
+        │ true         ┆ false  │
+        │ true         ┆ false  │
+        │ true         ┆ false  │
+        │ false        ┆ false  │
+        └──────────────┴────────┘
     """
     index_predicate = task_cfg.trigger.predicate
     anchors = anchors.select(
@@ -203,11 +250,17 @@ def label_replicates(
     events = normalize_events(events).select(EVENT_COLUMNS).sort(SUBJECT_ID, TIME)
     keys = [SUBJECT_ID, PREDICTION_TIME]
 
-    scored = extract_at(task_cfg, events, anchors, index_predicate).rename({BOOLEAN_VALUE: LABEL})
-    if set(label_windows) == set(task_cfg.windows):
+    nothing = anchors.head(0).with_columns(pl.lit(None, dtype=pl.Boolean).alias(LABEL))
+    if unsatisfiable_criteria(task_cfg):
+        scored = nothing
+    else:
+        scored = extract_at(task_cfg, events, anchors, index_predicate).rename({BOOLEAN_VALUE: LABEL})
+    label_only = restrict_windows(task_cfg, label_windows)
+    if unsatisfiable_criteria(label_only):
+        determinable = nothing.select(keys)
+    elif set(label_windows) == set(task_cfg.windows):
         determinable = scored.select(keys)
     else:
-        label_only = restrict_windows(task_cfg, label_windows)
         determinable = extract_at(label_only, events, anchors, index_predicate).select(keys)
     return (
         anchors.join(determinable.with_columns(pl.lit(True).alias(DETERMINABLE)), on=keys, how="left")

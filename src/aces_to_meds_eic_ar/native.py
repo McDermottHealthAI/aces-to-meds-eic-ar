@@ -41,6 +41,7 @@ from aces.types import ANY_EVENT_COLUMN, TemporalWindowBounds, ToEventWindowBoun
 from aces_relaxations import normalize, predicate_expr, print_ACES, validate_future_only
 
 from .expression import MarginalDraw
+from .labeler import unsatisfiable_criteria
 from .vocabulary import (
     MARGINAL_CODE,
     UnmatchedPolicy,
@@ -124,6 +125,7 @@ class Analysis:
         horizon_days: The advisory generation horizon (``None`` when a window reaches the record's end).
         needed_days: The exact temporal reach of the task (``inf`` with an event bound, ``None`` at the
             record's end).
+        unsatisfiable: The normalized labeler's criteria no count satisfies: no trajectory can be scored.
     """
 
     normalized: NormalizedTaskConfig
@@ -134,6 +136,7 @@ class Analysis:
     notes: tuple[str, ...]
     horizon_days: float | None
     needed_days: float | None
+    unsatisfiable: tuple[str, ...] = ()
 
     @property
     def task_tree(self) -> str:
@@ -355,6 +358,12 @@ def analyze(
             )
     for marginal in marginals:
         normalized.plain_predicates[marginal.predicate].code = marginal.sentinel
+    unsatisfiable = unsatisfiable_criteria(normalized)
+    if unsatisfiable:
+        notes.append(
+            "unsatisfiable criteria (the task's criteria contradict each other): "
+            f"{'; '.join(unsatisfiable)}; no trajectory can be scored, so every row abstains"
+        )
 
     horizon = generation_horizon_days(normalized, options.event_bound_budget_days)
     needed = generation_horizon_days(normalized, float("inf"))
@@ -390,6 +399,7 @@ def analyze(
         tuple(notes),
         horizon,
         needed,
+        unsatisfiable,
     )
 
 

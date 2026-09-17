@@ -189,7 +189,8 @@ P = n_positive / n_valid
 - `n_valid`: those that were determinable and satisfied every criterion (the scored ones);
 - `n_positive`: the scored ones labeled positive;
 - a row none of whose replicates could be scored **abstains** — null probability and predicted value, the
-    counts saying why.
+    counts saying why. Every row abstains for a task whose criteria contradict each other (the query lists
+    them under `unsatisfiable`).
 
 `decode_bundle` returns the index with the four counts and `predicted_boolean_probability` /
 `predicted_boolean_value` appended; `decode` returns the probabilities as an array aligned with the oracle's

@@ -122,6 +122,9 @@ class TrajectoryQuery:
         horizon_days: The advisory generation horizon (``None`` = unbounded / to the record's end).
         n_samples: How many futures to sample per index row (advisory to the runner).
         marginal_draws: Code draws per sample for the marginals.
+        unsatisfiable: The labeler's criteria no count satisfies (see
+            :func:`~aces_to_meds_eic_ar.labeler.unsatisfiable_criteria`): when there are any, no trajectory is
+            scored and every row abstains.
 
     Examples:
         >>> encoded = encode(sample_ACES_cfg, sample_model)
@@ -152,6 +155,7 @@ class TrajectoryQuery:
     horizon_days: float | None = None
     n_samples: int = 16
     marginal_draws: int = 8
+    unsatisfiable: tuple[str, ...] = ()
 
     @cached_property
     def config(self) -> TaskExtractorConfig:
@@ -169,7 +173,10 @@ class TrajectoryQuery:
         line = f"{body}, tau ~ model(history), horizon {horizon}, {self.n_samples} samples"
         if self.marginals:
             line += f", {self.marginal_draws} draws"
-        return "\n".join([line, *(f"  {m}" for m in self.marginals)])
+        lines = [line, *(f"  {m}" for m in self.marginals)]
+        if self.unsatisfiable:
+            lines.append(f"  no trajectory is scored: unsatisfiable {'; '.join(self.unsatisfiable)}")
+        return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-serializable representation."""
@@ -183,6 +190,7 @@ class TrajectoryQuery:
             "horizon_days": self.horizon_days,
             "n_samples": self.n_samples,
             "marginal_draws": self.marginal_draws,
+            "unsatisfiable": list(self.unsatisfiable),
         }
 
     @classmethod
@@ -196,6 +204,7 @@ class TrajectoryQuery:
             d.get("horizon_days"),
             int(d.get("n_samples", 16)),
             int(d.get("marginal_draws", 8)),
+            tuple(d.get("unsatisfiable", [])),
         )
 
     def write(self, output_dir: str | Path) -> Path:
@@ -224,6 +233,7 @@ class TrajectoryQuery:
         horizon_days: float | None = None,
         n_samples: int = 16,
         marginal_draws: int = 8,
+        unsatisfiable: Sequence[str] = (),
     ) -> TrajectoryQuery:
         """Builds a query from a labeler configuration object."""
         return cls(
@@ -234,6 +244,7 @@ class TrajectoryQuery:
             horizon_days,
             n_samples,
             marginal_draws,
+            tuple(unsatisfiable),
         )
 
 

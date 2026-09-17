@@ -198,6 +198,39 @@ def encode(
         Traceback (most recent call last):
             ...
         ValueError: The task configuration is not guaranteeably future-only:...
+
+        A task whose criteria contradict each other is encoded, but no trajectory can satisfy them: the
+        normalized labeler merges the two criteria into one no count meets (ACES itself would refuse to run
+        it), the query records that, and every row abstains while its label window still resolves:
+
+        >>> contradictory = TaskExtractorConfig(
+        ...     predicates={"a": PlainPredicateConfig("A"), "b": PlainPredicateConfig("B")},
+        ...     trigger=EventConfig("a"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "w0": WindowConfig("input.end", "start + 1d", False, True, {"b": "(1, None)"}, label="a"),
+        ...         "w1": WindowConfig("input.end", "start + 1d", False, True, {"b": "(None, 0)"}),
+        ...     },
+        ... )
+        >>> encoded = encode(contradictory, ModelSpec(Path("."), {"vocabulary": ["A", "B"]}))
+        >>> encoded.query.unsatisfiable
+        ('w0__w1: b (1, 0)',)
+        >>> print(encoded.notes[-1])
+        unsatisfiable criteria (the task's criteria contradict each other): w0__w1: b (1, 0); no trajectory
+        can be scored, so every row abstains
+        >>> TrajectoryQuery.from_dict(json.loads(json.dumps(encoded.query.to_dict()))) == encoded.query
+        True
+        >>> from aces_to_meds_eic_ar.expression import evaluate
+        >>> pt = datetime(2020, 1, 1)
+        >>> sample = pl.DataFrame({
+        ...     "subject_id": [1, 1], "prediction_time": [pt, pt], "code": ["A", "B"],
+        ...     "time": [pt + timedelta(hours=6), pt + timedelta(hours=12)],
+        ... })
+        >>> scores = evaluate(encoded.query, FrameOracle([sample, sample]))
+        >>> scores.select("n_trajectories", "n_determinable", "n_valid", "n_positive").row(0)
+        (2, 2, 0, 0)
+        >>> scores["predicted_boolean_probability"].to_list()
+        [None]
     """
     if options is None:
         options = EncodeOptions()
@@ -212,5 +245,6 @@ def encode(
         analysis.horizon_days,
         options.n_samples,
         options.marginal_draws,
+        analysis.unsatisfiable,
     )
     return EncodedTask(task_cfg, model, query, analysis.assumptions, analysis.notes, analysis, options)
