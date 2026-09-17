@@ -127,7 +127,8 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     it appears. `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the
     windows use);
 - an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
-    event-bounded hops budgeted; record-end windows unbounded).
+    event-bounded hops budgeted, except look-backs to prior events and searches that find the event they
+    start from, which reach no further than their anchor; record-end windows unbounded).
 
 **Death is terminal by default.** A generated trajectory ends at death, so a model whose vocabulary contains
 `MEDS_DEATH` is read as treating it as terminal (the marginal splice is cut there). A model may declare other
@@ -242,6 +243,9 @@ every option.
     keeps its missing members, and an out-of-vocabulary code is one process wherever it appears.
 - `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
     expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions).
+- `tests/test_generation_horizon.py` checks, for tasks that look back to guaranteed prior events with every
+    inclusivity, that the reported reach is the longest fixed-duration path and that futures cut there are
+    labeled as whole futures are.
 - `tests/test_bundle_contract.py` checks what `infer` writes against what `decode_bundle` reads: index time
     units and time zones, a shared multi-task bundle decoded task by task, and this README's bundle table.
 - Doctests in the package's modules, this README, and `docs/` run with the suite (`uv run pytest`);

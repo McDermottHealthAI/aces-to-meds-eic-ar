@@ -89,8 +89,11 @@ is biased negative); an event-bounded window whose bound never appears makes the
 window to the end of the record reads the generated span as the record (its last generated event ends the
 record). The task needs this assumption whenever it has an event-bounded window or gap, a record-end window,
 or a temporal reach longer than the span the runner generates (`EncodeOptions.generated_horizon_days`, when
-known). The encode step derives an *advisory horizon* (temporal extents summed; event-bounded hops budgeted)
-that the runner should cover.
+known). An event-bounded hop that cannot move forward does not count: a look-back to a prior event (which
+normalization keeps only when that event is guaranteed after the prediction time) reaches no further than its
+anchor, and neither does a search that includes its anchor for what the event found there already is (the
+check normalization adds that a looked-back-to event exists). The encode step derives an *advisory horizon*
+(temporal extents summed; event-bounded hops budgeted) that the runner should cover.
 
 ### Assumption 2: value bins (`VALUE_BINS`)
 
@@ -184,5 +187,7 @@ contributes only its samples.
     distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
     per out-of-vocabulary code).
 - `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression.
+- `tests/test_generation_horizon.py`: the reach of tasks that look back to guaranteed prior events (every
+    inclusivity) is their longest fixed-duration path, and futures cut there label as whole ones do.
 - `tests/test_bundle_contract.py`: the bundle `infer` writes and `decode_bundle` reads (index dtypes, shared
     multi-task bundles, the README's bundle table).

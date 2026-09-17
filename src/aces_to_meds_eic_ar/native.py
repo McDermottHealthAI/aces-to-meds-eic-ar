@@ -36,8 +36,9 @@ from enum import StrEnum
 from io import StringIO
 from typing import TYPE_CHECKING
 
-from aces.types import TemporalWindowBounds
+from aces.types import TemporalWindowBounds, ToEventWindowBounds
 from aces_relaxations import normalize, print_ACES, validate_future_only
+from aces_relaxations.predicates import implication
 
 from .expression import MarginalDraw
 from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
@@ -228,7 +229,9 @@ def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_da
     Walks every root-to-leaf path of the window tree summing temporal offsets; a forward event-bounded hop
     contributes ``event_bound_budget_days`` (a budget, not a bound: pass ``inf`` for the exact reach), a
     look-back hop (temporal, or to a prior event) contributes nothing, and a record-end hop makes the horizon
-    unbounded (``None``).
+    unbounded (``None``). A forward search that finds the event it starts from contributes nothing either: one
+    that includes its anchor (``right_inclusive``), from a position an event search found, for a predicate
+    every occurrence of the found one is an occurrence of.
 
     Examples:
         >>> from aces_relaxations import normalize
@@ -239,44 +242,83 @@ def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_da
 
         A look-back to a prior event (``end <- P``, which normalization keeps only when that event is
         guaranteed after the prediction time) reaches no further into the future than its anchor, just as a
-        temporal look-back does: this task reaches 35 days, so a runner generating 40 determines it.
+        temporal look-back does. Unless the window holds both of its ends, normalization also checks that the
+        prior event exists, with a search for the next ``P`` from it that includes its anchor: that search
+        finds the very event it starts from, so it reaches no further either. Spelled either way, this task
+        reaches 35 days, so a runner generating 40 determines it.
 
         >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
-        >>> since_admission = TaskExtractorConfig(
-        ...     predicates={
-        ...         "admission": PlainPredicateConfig("ICU_ADMISSION"),
-        ...         "discharge": PlainPredicateConfig("ICU_DISCHARGE"),
-        ...         "death": PlainPredicateConfig("MEDS_DEATH"),
-        ...     },
-        ...     trigger=EventConfig("admission"),
-        ...     windows={
-        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
-        ...         "wait": WindowConfig("input.end", "start + 5d", False, True, {"admission": "(1, None)"}),
-        ...         "target": WindowConfig("wait.end", "start + 30d", False, True, label="death"),
-        ...         "since": WindowConfig(
-        ...             "end <- admission", "target.end", True, True, has={"discharge": "(None, 0)"}
-        ...         ),
-        ...     },
-        ... )
-        >>> normalized = normalize(since_admission, allow_end_rooted=True)
-        >>> print_ACES(normalized)
+        >>> def since_admission(start_inclusive):
+        ...     admitted, undischarged = {"admission": "(1, None)"}, {"discharge": "(None, 0)"}
+        ...     return TaskExtractorConfig(
+        ...         predicates={
+        ...             "admission": PlainPredicateConfig("ICU_ADMISSION"),
+        ...             "discharge": PlainPredicateConfig("ICU_DISCHARGE"),
+        ...             "death": PlainPredicateConfig("MEDS_DEATH"),
+        ...         },
+        ...         trigger=EventConfig("admission"),
+        ...         windows={
+        ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...             "wait": WindowConfig("input.end", "start + 5d", False, True, admitted),
+        ...             "target": WindowConfig("wait.end", "start + 30d", False, True, label="death"),
+        ...             "since": WindowConfig(
+        ...                 "end <- admission", "target.end", start_inclusive, True, undischarged
+        ...             ),
+        ...         },
+        ...     )
+        >>> print_ACES(normalize(since_admission(start_inclusive=False), allow_end_rooted=True))
         trigger; **Prediction Time**
         ├── (+5 days, 0:00:00) wait.end
         │   └── (+30 days, 0:00:00) target.end; **Label: Presence of death**
         ├── (+5 days, 0:00:00) wait_criteria.end (at least 1 admission)
-        └── (+35 days, 0:00:00) since__wait__target.end
-            └── (prior admission) since.start (at least 1 admission; no discharge)
-        >>> generation_horizon_days(normalized, 30.0), generation_horizon_days(normalized, float("inf"))
-        (35.0, 35.0)
-        >>> required_assumptions(since_admission, sample_model, generated_horizon_days=40.0)
-        frozenset()
-        >>> sorted(map(str, required_assumptions(since_admission, sample_model, generated_horizon_days=30.0)))
-        ['horizon']
+        ├── (+35 days, 0:00:00) since__wait__target.end
+        │   └── (prior admission) since.start (no discharge)
+        └── (+35 days, 0:00:00) since_bounding_event__wait__target.end
+            └── (prior admission) since_bounding_event__since.start
+                └── (next admission) since_bounding_event.end (at least 1 admission)
+        >>> inf = float("inf")
+        >>> for start_inclusive in (True, False):
+        ...     task = since_admission(start_inclusive)
+        ...     normalized = normalize(task, allow_end_rooted=True)
+        ...     budgeted, exact = (generation_horizon_days(normalized, days) for days in (30.0, inf))
+        ...     fits = required_assumptions(task, sample_model, generated_horizon_days=40.0)
+        ...     short = required_assumptions(task, sample_model, generated_horizon_days=30.0)
+        ...     print(start_inclusive, budgeted, exact, sorted(map(str, fits)), sorted(map(str, short)))
+        True 35.0 35.0 [] ['horizon']
+        False 35.0 35.0 [] ['horizon']
+
+        A search from a found event moves forward when it does not include its anchor, or when it searches for
+        something the found event need not be:
+
+        >>> def after_admission(end, end_inclusive):
+        ...     return TaskExtractorConfig(
+        ...         predicates={
+        ...             "admission": PlainPredicateConfig("ICU_ADMISSION"),
+        ...             "discharge": PlainPredicateConfig("ICU_DISCHARGE"),
+        ...         },
+        ...         trigger=EventConfig("admission"),
+        ...         windows={
+        ...             "wait": WindowConfig("trigger", "start + 5d", True, True, {"admission": "(2, None)"}),
+        ...             "since": WindowConfig("end <- admission", "wait.end", False, True),
+        ...             "after": WindowConfig("since.start", end, True, end_inclusive),
+        ...         },
+        ...     )
+        >>> for end, end_inclusive in (
+        ...     ("start -> admission", True), ("start -> admission", False), ("start -> discharge", True)
+        ... ):
+        ...     print(end, end_inclusive, generation_horizon_days(after_admission(end, end_inclusive), 30.0))
+        start -> admission True 5.0
+        start -> admission False 35.0
+        start -> discharge True 35.0
     """
     root = task_cfg.window_tree
+    implies = implication(task_cfg)
 
     def walk(node) -> float | None:
         best = 0.0
+        own = getattr(node, "endpoint_expr", None)
+        # the predicate an event occurs of at this node's time, when an event search found the node
+        found = own.end_event.lstrip("-") if isinstance(own, ToEventWindowBounds) else None
         for child in node.children:
             bound = getattr(child, "endpoint_expr", None)
             if isinstance(bound, TemporalWindowBounds):
@@ -288,6 +330,9 @@ def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_da
                 return None
             elif bound.end_event.startswith("-"):
                 # a look-back to a prior event lands between the prediction time and its anchor
+                step = 0.0
+            elif bound.right_inclusive and found is not None and implies(found, bound.end_event):
+                # a search that includes its anchor, for what the event found there is, finds that event
                 step = 0.0
             else:
                 step = event_bound_budget_days
