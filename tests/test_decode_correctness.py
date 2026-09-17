@@ -30,8 +30,8 @@ def sample_poisson_trajectories(rng, rate_per_day: dict[str, float], horizon_day
         rows = []
         for row in range(N_ROWS):
             pt = T0 + timedelta(days=row)  # distinct prediction times per index row
-            # a sentinel event guarantees every (row, sample) appears in the frame: a real generator
-            # always emits something, and a row absent from a trajectory file counts as rejected
+            # a sentinel event guarantees every (row, sample) appears in the frame: a frame cannot hold an
+            # empty future, and a row absent from a trajectory file is no sample of that row
             rows.append((row + 1, pt, pt + timedelta(hours=1), "NOOP"))
             for code, rate in rate_per_day.items():
                 n = rng.poisson(rate * horizon_days)

@@ -362,7 +362,7 @@ def analyze(
     if needed is None:
         notes.append(
             "a window reaches the end of the record: the generation horizon is unbounded (the runner's own "
-            "budget applies); trajectories ending early yield undeterminable labels"
+            "budget applies), and a trajectory's last generated event is read as the end of its record"
         )
         assumptions.add(Assumption.HORIZON)
     elif needed == float("inf"):

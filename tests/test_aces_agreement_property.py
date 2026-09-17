@@ -4,9 +4,14 @@ A world of independent piecewise-exponential clocks (one per code, recurring as 
 without a terminal ``MEDS_DEATH`` after which the record ends, is simulated into a MEDS dataset with one or
 two prediction times per subject. A random future-only ACES configuration is extracted from it with ACES
 itself. The same configuration is encoded for a model whose vocabulary is the world's, the index is every
-trigger row, and the "sampled trajectories" are each row's own true future (one sample per row). The decode
-must then agree with ACES exactly: a row is scored (``n_valid == 1``) exactly when ACES extracts it, and its
-probability is that row's ACES label.
+trigger row with a non-empty true future, and the "sampled trajectories" are each row's own true future (one
+sample per row). The decode must then agree with ACES exactly: a row is scored (``n_valid == 1``) exactly when
+ACES extracts it, and its probability is that row's ACES label.
+
+A trajectory frame cannot represent an empty future (a row with no events is absent from the frame, and a row
+absent from every sample cannot be decoded), and a real index never holds a row whose record ends before its
+prediction time, so the index leaves such rows out. Nothing is added to a future: an extra event would count
+toward ``_ANY_EVENT`` criteria and move the end of the record.
 
 Nothing is assumed of the data here (a sample says everything, and the vocabulary is complete); what is tested
 is the labeler itself: the normalized form applied through ``extract_at`` to re-keyed replicates, with several
@@ -184,24 +189,12 @@ def cases(draw: st.DrawFn):
 
 
 def own_futures(data: pl.DataFrame, index: pl.DataFrame) -> pl.DataFrame:
-    """Each index row's own future as a trajectory frame: the subject's events after the prediction time.
-
-    A sentinel event a minute after the prediction time keeps every row present, as a runner that always emits
-    something would (a row with an empty future is a sample all the same).
-    """
-    sentinel = index.select(
-        "subject_id",
-        "prediction_time",
-        (pl.col("prediction_time") + timedelta(minutes=1)).alias("time"),
-        pl.lit("NOOP").alias("code"),
-        pl.lit(None, dtype=pl.Float64).alias("numeric_value"),
-    )
-    future = (
+    """Each index row's own future as a trajectory frame: the subject's events after the prediction time."""
+    return (
         index.join(data, on="subject_id", how="inner")
         .filter(pl.col("time") > pl.col("prediction_time"))
         .select("subject_id", "prediction_time", "time", "code", "numeric_value")
     )
-    return pl.concat([sentinel, future])
 
 
 @SETTINGS
@@ -216,18 +209,24 @@ def test_own_future_decodes_to_the_aces_label(case, seed):
     data = simulate(codes, rates, edges, terminal, np.random.default_rng(seed))
     labels = extract(cfg, data)
     assume(labels.height > 0)
-    index = (
+    keys = ["subject_id", "prediction_time"]
+    triggers = (
         data.filter(pl.col("code") == "TRIGGER")
         .select("subject_id", (pl.col("time") + timedelta(hours=input_hours)).alias("prediction_time"))
         .unique()
-        .sort("subject_id", "prediction_time")
+        .sort(keys)
     )
-    assert labels.join(index, on=["subject_id", "prediction_time"], how="anti").height == 0
+    assert labels.join(triggers, on=keys, how="anti").height == 0
+    futures = own_futures(data, triggers)
+    # a row whose record ends before its prediction time has no future to sample: no real index holds it
+    index = triggers.join(futures.select(keys).unique(), on=keys, how="semi").sort(keys)
+    assume(index.height > 0)
+    labels = labels.join(index, on=keys, how="semi")
 
     with tempfile.TemporaryDirectory() as tmp:
         out = infer(encoded, index).write(tmp)
         (out / "trajectories").mkdir()
-        own_futures(data, index).write_parquet(out / "trajectories" / "0.parquet")
+        futures.write_parquet(out / "trajectories" / "0.parquet")
         predictions = decode_bundle(out, index)
 
     scored = predictions.filter(pl.col("n_valid") > 0).select(
@@ -235,7 +234,6 @@ def test_own_future_decodes_to_the_aces_label(case, seed):
         "prediction_time",
         (pl.col("predicted_boolean_probability") > 0.5).alias("boolean_value"),
     )
-    keys = ["subject_id", "prediction_time"]
     disagreements = (
         scored.join(labels, on=keys, how="full", coalesce=True)
         .filter(pl.col("boolean_value").ne_missing(pl.col("boolean_value_right")))

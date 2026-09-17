@@ -157,9 +157,11 @@ subdirectories are allowed), each holding every row's sampled future as MEDS-lik
 | `numeric_value`   | Optional numeric value.                        |
 
 A row absent from a trajectory file simply has one sample fewer; a row absent from every file cannot be
-decoded. The runner may also record `inference_stats.json` (`gpu_seconds`: wall time of the generation
-process times the GPUs it occupied, a parallelism-invariant cost; `n_rows_scored`), from which `task_costs`
-attributes a fair *standalone* cost to each task of a shared bundle.
+decoded. A trajectory file therefore cannot represent an *empty* future: a row with no event after its
+prediction time is absent from the file, and so is no sample of that row. A window to the end of the record
+reads a trajectory's last event as the end of the record. The runner may also record `inference_stats.json`
+(`gpu_seconds`: wall time of the generation process times the GPUs it occupied, a parallelism-invariant cost;
+`n_rows_scored`), from which `task_costs` attributes a fair *standalone* cost to each task of a shared bundle.
 [`scripts/meicar_run_bundle.py`](scripts/meicar_run_bundle.py) is a reference runner driving
 [`MEDS_EIC_AR`](https://github.com/mmcdermott/MEDS_EIC_AR)'s `MEICAR_generate_trajectories`.
 
@@ -216,8 +218,8 @@ every option.
     `required_assumptions` must name what the construction implies; deterministic counterexamples show each
     assumption is needed.
 - `tests/test_aces_agreement_property.py` extracts random future-only configurations with ACES from
-    simulated MEDS data and decodes each row's own future as its one sample: the decode must score exactly
-    the rows ACES extracts and label them as ACES does.
+    simulated MEDS data and decodes each row's own future as its one sample (every row with a non-empty true
+    future): the decode must score exactly the rows ACES extracts and label them as ACES does.
 - `tests/test_decode_correctness.py` samples trajectories from known Poisson processes, so every decoded
     quantity has an analytic value: the label probability, the condition-rejection rate, and (via
     memorylessness) conditional label probabilities; it pins that a label-coupled condition (a gap forbidding

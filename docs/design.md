@@ -84,13 +84,13 @@ run per chunk.
 
 ### Assumption 1: the generated span suffices (`HORIZON`)
 
-A sample says nothing past where generation stopped. A temporal window past the span counts nothing (the
-label is biased negative); an event-bounded window whose bound never appears makes the trajectory
-undeterminable; a window to the end of the record reads the generated span as the record. The task needs
-this assumption whenever it has an event-bounded window or gap, a record-end window, or a temporal reach
-longer than the span the runner generates (`EncodeOptions.generated_horizon_days`, when known). The encode
-step derives an *advisory horizon* (temporal extents summed; event-bounded hops budgeted) that the runner
-should cover.
+A sample says nothing past where generation stopped. A temporal window past the span counts nothing (the label
+is biased negative); an event-bounded window whose bound never appears makes the trajectory undeterminable; a
+window to the end of the record reads the generated span as the record (its last generated event ends the
+record). The task needs this assumption whenever it has an event-bounded window or gap, a record-end window,
+or a temporal reach longer than the span the runner generates (`EncodeOptions.generated_horizon_days`, when
+known). The encode step derives an *advisory horizon* (temporal extents summed; event-bounded hops budgeted)
+that the runner should cover.
 
 ### Assumption 2: value bins (`VALUE_BINS`)
 
@@ -160,8 +160,8 @@ contributes only its samples.
     assumption is needed and that precursors are not one.
 - `tests/test_aces_agreement_property.py`: random future-only configurations extracted by ACES from
     simulated MEDS data (with or without a terminal code, one or two prediction times per subject); with
-    each row's own future as its single sample, the decode must score exactly the rows ACES extracts and
-    label them as ACES does.
+    each row's own future as its single sample (every row with a non-empty true future), the decode must
+    score exactly the rows ACES extracts and label them as ACES does.
 - `tests/test_decode_correctness.py`: analytic checks on Poisson worlds (label rates, rejection rates, a
     label-coupled criterion honored natively, abstention, truncation bias, the uniform mixture).
 - `tests/test_end_to_end_property.py`: arbitrary configurations, synthetic models, and indexes run end to

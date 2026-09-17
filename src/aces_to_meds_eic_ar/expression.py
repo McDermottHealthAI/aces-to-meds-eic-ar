@@ -247,7 +247,10 @@ class Oracle(Protocol):
     ``index`` lists the ``(subject_id, prediction_time)`` rows any sample covers, in a fixed order (the order
     of the decoded probabilities); ``samples`` yields one frame per sampled future, each holding the futures
     of the rows it covers as MEDS-like events (``subject_id``, ``prediction_time``, ``time``, ``code``,
-    ``numeric_value``). A row absent from a sample simply has one sample fewer.
+    ``numeric_value``). A row absent from a sample simply has one sample fewer. A sample therefore cannot
+    represent an *empty* future: a row with no event after its prediction time is absent from the frame, and
+    so is no sample of that row. A window to the end of the record reads a sample's last event as the end of
+    the record.
     """
 
     @property
