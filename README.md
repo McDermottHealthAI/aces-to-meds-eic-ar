@@ -114,7 +114,13 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     assumption: a code's bins partition that code's events, so "an `HR` event" is "an `HR` event in one of
     `HR`'s bins". A vocabulary that bins a code without keeping a bare token for it — what a real tokenizer
     produces — therefore does not put that code out of vocabulary, and the classifier (`vocabulary_matches`,
-    `required_assumptions`) reads the vocabulary exactly as the rewriter does;
+    `required_assumptions`) reads the vocabulary exactly as the rewriter does. A predicate's code
+    specification is matched against the vocabulary's tokens themselves too, bin tokens included, so a task
+    written against the tokenizer's own vocabulary — naming `HR//value_[100.0,inf)`, matching bin tokens with
+    a regex, or listing one — resolves onto the tokens it names, each read under a value constraint by its
+    own interval. A token that only *looks* like a bin, because its bounds are not numbers
+    (`NOTE//value_[low,high)`), is an ordinary code: it is never parsed, and a value constraint on it is
+    dropped as on any other code the vocabulary bins nowhere;
 - a predicate matching no emittable code is, by default, decoded as a **marginal**: at decode time each
     trajectory sample is labeled under `marginal_draws` independent code draws, drawn per row; for each draw,
     the drawn code's events are taken from an **independent sample of the same row** (another trajectory file

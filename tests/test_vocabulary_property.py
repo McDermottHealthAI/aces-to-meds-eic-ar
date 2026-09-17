@@ -15,12 +15,23 @@ constraint's bounds and their float neighbours when they lie in the bin. ACES's
 - under ``partial="include"`` a bin is returned iff some value in it satisfies the predicate, decided
   analytically with interval arithmetic and cross-checked against the samples.
 
-A second property covers the *unconstrained* predicates that :func:`~aces_to_meds_eic_ar.quantized_codes`
-resolves for the same vocabularies: a predicate with no value constraint must match every bin of every code
-it matches, plus those codes' bare tokens, because a code's bins partition that code's events. It is
-cross-checked the same way: a token is returned iff ACES's predicate holds on every event that token stands
-for — for a bare token, an event whose ``numeric_value`` is null, which an unconstrained predicate accepts
-(ACES yields ``True``) and a value-constrained one does not (ACES yields null).
+Two further properties cover :func:`~aces_to_meds_eic_ar.quantized_codes` on the same vocabularies, grown to
+hold tokens that only look like bins because their bounds are not numbers (``NOTE//value_[low,high)``, an
+ordinary code) and asked of predicates that sometimes name one of the vocabulary's tokens outright, as a task
+written against the tokenizer's vocabulary does. Which codes and which tokens a predicate's code specification
+matches is ACES's own question, asked of ACES by evaluating ``MEDS_eval_expr`` with the value constraint
+dropped; the value question is asked of ACES too, by evaluating the constraint alone on values sampled across
+a bin.
+
+- A predicate with **no value constraint** must match every bin of every code it matches, plus those codes'
+  bare tokens, because a code's bins partition that code's events, and plus every token it names outright. A
+  token resolved through its code is cross-checked event-wise: it is returned iff ACES's predicate holds on
+  every event that token stands for — for a bare token, an event whose ``numeric_value`` is null, which an
+  unconstrained predicate accepts (ACES yields ``True``) and a value-constrained one does not (ACES yields
+  null).
+- A predicate **with** a value constraint must take the bins meeting it — of the codes it matches and of the
+  bin tokens it names — and, of the remaining tokens it names, only those whose code has no bins at all, with
+  the constraint dropped.
 """
 
 import math
@@ -170,7 +181,14 @@ def aces_satisfies(
 @given(bins=tilings(), predicate=constraints(), data=st.data())
 def test_value_bins_agree_with_aces(bins: dict[str, Interval], predicate: PlainPredicateConfig, data):
     """A bin is returned iff ACES's predicate holds on all (exclude) or some (include) of its values."""
-    others = ["HR", "SBP//value_[-inf,inf)", "HRV//value_[0.0,1.0)"]
+    others = [
+        "HR",
+        "SBP//value_[-inf,inf)",
+        "HRV//value_[0.0,1.0)",
+        # only look like bins: their bounds are not numbers, so they are ordinary codes, never parsed
+        "NOTE//value_[low,high)",
+        "HR//value_[low,high)",
+    ]
     vocabulary = data.draw(st.permutations([*bins, *others]))
     include = quantized_value_codes(predicate, vocabulary, partial="include")
     exclude = quantized_value_codes(predicate, vocabulary, partial="exclude")
@@ -204,30 +222,37 @@ def test_unconstrained_predicate_matches_no_bin(bins: dict[str, Interval], code)
         assert quantized_value_codes(PlainPredicateConfig(code), bins, partial=partial) == []
 
 
-# the MEDS codes the drawn vocabularies' tokens stand for, and the extra tokens beyond the ``HR`` tiling:
-# each token maps to the code its events carry and the value bin it denotes (``None`` for a bare token)
-BASE_CODES = ["HR", "SBP", "HRV", "MEDS_DEATH"]
+# A vocabulary: each token mapped to the MEDS code its events carry and the value bin it denotes
+Tokens = dict[str, tuple[str, Interval | None]]
+
+# The extra tokens beyond the ``HR`` tiling, in the same shape. ``*//value_[low,high)`` only looks like a bin
+# — its bounds are not numbers — so it is an ordinary code, standing for events that carry it verbatim.
 EXTRA_TOKENS: dict[str, tuple[str, Interval | None]] = {
     "HR": ("HR", None),
+    "HR//value_[low,high)": ("HR//value_[low,high)", None),
     "SBP": ("SBP", None),
     "SBP//value_[0.0,140.0)": ("SBP", Interval(0.0, True, 140.0, False)),
     "HRV": ("HRV", None),
     "HRV//value_[0.0,1.0)": ("HRV", Interval(0.0, True, 1.0, False)),
     "MEDS_DEATH": ("MEDS_DEATH", None),
+    "NOTE//value_[low,high)": ("NOTE//value_[low,high)", None),
 }
-UNCONSTRAINED_CODES = [
+LOOKALIKE_BINS = ["HR//value_[low,high)", "NOTE//value_[low,high)"]
+CODE_FORMS = [
     "HR",
     "MEDS_DEATH",
     {"regex": "^HR$"},
     {"regex": "^HR"},
     {"regex": "^(HR|MEDS_DEATH)$"},
+    {"regex": "value_"},
+    {"regex": "^HR//value_"},
     {"any": ["HR", "HRV"]},
     {"any": ["SBP", "XX"]},
 ]
 
 
 @st.composite
-def vocabularies(draw) -> dict[str, tuple[str, Interval | None]]:
+def vocabularies(draw) -> Tokens:
     """Draws a vocabulary: an ``HR`` tiling plus a subset of the extra tokens, with what each stands for."""
     tokens = {code: ("HR", interval) for code, interval in draw(tilings()).items()}
     for code in draw(st.lists(st.sampled_from(sorted(EXTRA_TOKENS)), unique=True)):
@@ -235,34 +260,115 @@ def vocabularies(draw) -> dict[str, tuple[str, Interval | None]]:
     return tokens
 
 
+@st.composite
+def resolutions(draw, constrained: bool) -> tuple[Tokens, PlainPredicateConfig]:
+    """Draws a vocabulary and a predicate for it, whose code sometimes names one of its tokens outright."""
+    tokens = draw(vocabularies())
+    token = draw(st.sampled_from(sorted(tokens)))
+    code = draw(st.one_of(st.sampled_from(CODE_FORMS), st.just(token), st.just({"any": [token, "HR"]})))
+    if not constrained:
+        return tokens, PlainPredicateConfig(code)
+    flag = st.sampled_from([None, True, False])
+    value_min, value_max = draw(st.one_of(st.none(), GRID)), draw(st.one_of(st.none(), GRID))
+    if value_min is None and value_max is None:
+        value_min = draw(GRID)
+    return tokens, PlainPredicateConfig(code, value_min, value_max, draw(flag), draw(flag))
+
+
+def aces_matched_code(predicate: PlainPredicateConfig, code: str) -> bool:
+    """Whether ACES's own code test matches a code: its expression with the value constraint dropped."""
+    return aces_satisfies(PlainPredicateConfig(predicate.code), [None], code=code) == [True]
+
+
+def aces_value_verdicts(predicate: PlainPredicateConfig, interval: Interval) -> list[bool]:
+    """ACES's value test alone, on values sampled across a bin, asked of a code the predicate names."""
+    probe = PlainPredicateConfig(
+        "PROBE",
+        predicate.value_min,
+        predicate.value_max,
+        predicate.value_min_inclusive,
+        predicate.value_max_inclusive,
+    )
+    values = samples(interval, predicate)
+    assert values, f"no sample in non-empty bin {interval}"
+    return aces_satisfies(probe, values, code="PROBE")
+
+
+def matched_and_named(tokens: Tokens, predicate: PlainPredicateConfig) -> tuple[set[str], set[str]]:
+    """The MEDS codes the predicate's code specification matches, and the tokens it names outright."""
+    matched = {c for c in {base for base, _ in tokens.values()} if aces_matched_code(predicate, c)}
+    return matched, {t for t in tokens if aces_matched_code(predicate, t)}
+
+
 @settings(max_examples=200, deadline=None)
-@given(tokens=vocabularies(), code=st.sampled_from(UNCONSTRAINED_CODES), data=st.data())
-def test_unconstrained_predicate_matches_every_bin_of_its_codes(tokens, code, data):
-    """An unconstrained predicate matches every bin of every code it matches, plus those bare codes."""
-    predicate = PlainPredicateConfig(code)
+@given(drawn=resolutions(constrained=False), data=st.data())
+def test_unconstrained_predicate_matches_every_bin_of_its_codes(drawn, data):
+    """An unconstrained predicate matches every bin of every code it matches, plus the tokens it names."""
+    tokens, predicate = drawn
     vocabulary = data.draw(st.permutations(sorted(tokens)))
     resolved = quantized_codes(predicate, vocabulary)
 
-    assert resolved == sorted(resolved)
+    assert resolved == sorted(set(resolved))
     assert set(resolved) <= set(tokens)
 
-    # which MEDS codes the predicate matches is ACES's own question, asked of ACES
-    matched = {c for c in BASE_CODES if aces_satisfies(predicate, [None], code=c) == [True]}
-    event(f"{len(matched)} of {len(BASE_CODES)} codes matched")
-    event("bins only" if not (set(tokens) & set(BASE_CODES)) else "bins and bare codes")
-    assert resolved == sorted(t for t, (base, _) in tokens.items() if base in matched)
+    matched, named = matched_and_named(tokens, predicate)
+    through_code = {t for t, (base, _) in tokens.items() if base in matched}
+    event(f"{len(matched)} of {len({base for base, _ in tokens.values()})} codes matched")
+    event("names tokens beyond its codes" if named - through_code else "codes only")
+    assert resolved == sorted(through_code | named)
 
     for token, (base, interval) in tokens.items():
-        # the events a token stands for: its bin's values, or any value at all for a bare token
+        # the events a token stands for: its bin's values, or any value at all for a token denoting no bin
         values = [None, -FAR, 0.0, FAR] if interval is None else samples(interval, predicate)
         assert values, f"no sample in non-empty bin {token}"
         satisfied = aces_satisfies(predicate, values, code=base)
-        assert all(satisfied) == (token in resolved), (token, code, values, satisfied)
-        assert any(satisfied) == (token in resolved), (token, code, values, satisfied)
+        if base in matched:  # taken through its code: ACES holds on every event the token stands for
+            assert all(satisfied) and token in resolved, (token, predicate.code, values, satisfied)
+        elif token in named:  # named outright: the token is the model's, not a MEDS code its events carry
+            assert token in resolved and not any(satisfied), (token, predicate.code, values, satisfied)
+        else:
+            assert token not in resolved and not any(satisfied), (token, predicate.code, values, satisfied)
 
     # a bare token's events carry no binned value; ACES accepts a null value under an unconstrained
     # predicate (True) but not under a value constraint (null), which is why bare tokens join the bins
     # here and not in the value-constrained resolution
     for base in matched:
-        assert aces_satisfies(PlainPredicateConfig(code), [None], code=base) == [True]
-        assert aces_satisfies(PlainPredicateConfig(code, value_min=0), [None], code=base) == [None]
+        assert aces_satisfies(PlainPredicateConfig(predicate.code), [None], code=base) == [True]
+        assert aces_satisfies(PlainPredicateConfig(predicate.code, value_min=0), [None], code=base) == [None]
+
+
+@settings(max_examples=300, deadline=None)
+@given(drawn=resolutions(constrained=True), data=st.data())
+def test_value_constrained_predicate_takes_the_bins_meeting_it(drawn, data):
+    """A value constraint keeps the bins meeting it, and the named tokens of codes that have no bins."""
+    tokens, predicate = drawn
+    vocabulary = data.draw(st.permutations(sorted(tokens)))
+    matched, named = matched_and_named(tokens, predicate)
+    binned = {base for base, interval in tokens.values() if interval is not None}
+
+    by_policy = {}
+    for partial in ("include", "exclude"):
+        expected = set()
+        for token, (base, interval) in tokens.items():
+            if interval is None:
+                # a token denoting no bin carries no value the constraint can hold on, unless its code has
+                # no bins at all, in which case it is taken with the constraint dropped
+                if token in named and base not in binned:
+                    expected.add(token)
+                continue
+            verdicts = aces_value_verdicts(predicate, interval)
+            meets = all(verdicts) if partial == "exclude" else any(verdicts)
+            if meets and (base in matched or token in named):
+                expected.add(token)
+        by_policy[partial] = quantized_codes(predicate, vocabulary, partial=partial)
+        assert by_policy[partial] == sorted(expected), (partial, predicate.code, tokens)
+        assert by_policy[partial] == sorted(set(by_policy[partial]))
+
+    assert set(by_policy["exclude"]) <= set(by_policy["include"])
+    exact = by_policy["include"] == by_policy["exclude"]
+    event("exact (include == exclude)" if exact else "partly overlapping bins")
+    beyond = named - {t for t, (base, _) in tokens.items() if base in matched}
+    event("names tokens beyond its codes" if beyond else "codes only")
+    kept = [t for t in by_policy["include"] if tokens[t][1] is None]
+    event(f"{'keeps' if kept else 'keeps no'} token of a code without bins (the constraint dropped)")
+    event(f"{'has' if any(t in LOOKALIKE_BINS for t in tokens) else 'has no'} bin-lookalike token")

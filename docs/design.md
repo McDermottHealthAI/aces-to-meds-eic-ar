@@ -121,6 +121,15 @@ predicates on one code two independent processes. The rewriter (`restrict_to_voc
 that decides whether a predicate is in the vocabulary (`vocabulary_matches`, and through it
 `required_assumptions`) resolve with the same function, `quantized_codes`, so they cannot disagree.
 
+A predicate's code specification is read twice: *directly*, against the whole vocabulary with bin tokens
+included, and as a *base code*, against the codes whose bins the vocabulary holds. A task written against the
+tokenizer's own vocabulary therefore reaches the tokens it names (`HR//value_[100.0,inf)`), matches with a
+regex, or lists, and a value constraint on such a token is read against that token's own interval, exactly as
+one reached through its base code is. A token that only *looks* like a bin, because its bounds are not
+numbers (`NOTE//value_[low,high)`), is an ordinary code: it is matched directly, never parsed (so it disturbs
+no other predicate's resolution), and under a value constraint it behaves like any other code the vocabulary
+bins nowhere — the constraint is dropped.
+
 ### Assumption 3: out-of-vocabulary predicates (`MARGINAL_MIXTURE`, `NEVER_OCCURS`)
 
 A predicate the model cannot emit (no code, value bin, or bare code of the vocabulary matches it) never

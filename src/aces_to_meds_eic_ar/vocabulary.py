@@ -8,7 +8,8 @@ in-vocabulary code".
 
 A *quantized* vocabulary, where a tokenizer folds a code's numeric value into the code itself
 (``HR//value_[60.0,100.0)``), is read instead with ``quantized_codes``: a predicate resolves onto the bins of
-the codes it matches rather than onto bare codes the vocabulary may not contain at all.
+the codes it matches rather than onto bare codes the vocabulary may not contain at all, and onto the tokens it
+names outright, as a task written against the tokenizer's own vocabulary does.
 
 This used to live in ``aces_relaxations`` and moved here when that package was trimmed to model-agnostic
 structure for its public release: which codes a model can express is a property of the model, not of ACES.
@@ -163,20 +164,63 @@ def _constraint_interval(predicate: PlainPredicateConfig) -> _Interval:
 def _value_bins(vocabulary: Iterable[str]) -> dict[str, list[tuple[str, _Interval]]]:
     """Returns the vocabulary's value-bin codes and their intervals, keyed by base code.
 
+    A code that only looks like a value bin, because its bounds are not numbers, is an ordinary code: it is
+    left out of the table rather than read as a malformed bin.
+
     Examples:
         >>> _value_bins(["HR", "HR//value_(-inf,60.0]", "HR//value_[60.0,100.0)"])
         {'HR': [('HR//value_(-inf,60.0]', _Interval(lo=-inf, lo_closed=False, hi=60.0, hi_closed=True)),
                 ('HR//value_[60.0,100.0)', _Interval(lo=60.0, lo_closed=True, hi=100.0, hi_closed=False))]}
+        >>> _value_bins(["NOTE//value_[low,high)", "HR//value_[60.0,100.0)"])
+        {'HR': [('HR//value_[60.0,100.0)', _Interval(lo=60.0, lo_closed=True, hi=100.0, hi_closed=False))]}
     """
     bins: dict[str, list[tuple[str, _Interval]]] = {}
     for code in vocabulary:
         m = VALUE_BIN.match(code)
-        if m:
-            interval = _interval(
-                _parse_bound(m["lo"]), m["lo_br"] == "[", _parse_bound(m["hi"]), m["hi_br"] == "]"
-            )
-            bins.setdefault(m["base"], []).append((code, interval))
+        if not m:
+            continue
+        try:
+            lo, hi = _parse_bound(m["lo"]), _parse_bound(m["hi"])
+        except ValueError:
+            continue  # bounds that are not numbers: an ordinary code that happens to look like a bin
+        bins.setdefault(m["base"], []).append((code, _interval(lo, m["lo_br"] == "[", hi, m["hi_br"] == "]")))
     return bins
+
+
+def _check_partial(partial: str) -> None:
+    """Validates a partial-overlap policy.
+
+    Examples:
+        >>> _check_partial("include") is None
+        True
+        >>> _check_partial("sometimes")
+        Traceback (most recent call last):
+            ...
+        ValueError: Unknown partial policy 'sometimes'; expected one of ['include', 'exclude'].
+    """
+    if partial not in ("include", "exclude"):
+        raise ValueError(f"Unknown partial policy '{partial}'; expected one of ['include', 'exclude'].")
+
+
+def _meets(interval: _Interval, constraint: _Interval, partial: Literal["include", "exclude"]) -> bool:
+    """Returns whether a bin meets a constraint: it lies inside it, or, under ``"include"``, overlaps it.
+
+    A bin holding no value meets nothing.
+
+    Examples:
+        >>> cut, above_5 = _interval(0.0, True, 10.0, False), _interval(5.0, False, float("inf"), False)
+        >>> _meets(cut, above_5, "include"), _meets(cut, above_5, "exclude")
+        (True, False)
+        >>> _meets(_interval(0.0, True, 5.0, False), _interval(-1.0, True, 5.0, True), "exclude")
+        True
+        >>> _meets(_interval(5.0, True, 5.0, False), _interval(0.0, True, 10.0, False), "include")
+        False
+    """
+    if _is_empty(interval):
+        return False
+    meet = _intersection(interval, constraint)
+    inside = meet == interval  # a non-empty interval equals its intersection iff it is a subset
+    return inside or (partial == "include" and not _is_empty(meet))
 
 
 def quantized_value_codes(
@@ -296,6 +340,13 @@ def quantized_value_codes(
         >>> quantized_value_codes(PlainPredicateConfig("HR", value_min=0), points, partial="include")
         ['HR//value_[5.0,5.0]']
 
+    A token that only looks like a bin, because its bounds are not numbers, is an ordinary code rather than a
+    malformed bin, so it is no bin of ``NOTE`` and no parse error either (``quantized_codes`` is the reading
+    that matches it, as the code it is):
+
+        >>> quantized_value_codes(PlainPredicateConfig("NOTE", value_min=1), ["NOTE//value_[low,high)"])
+        []
+
     A predicate without value constraints matches nothing, and ``partial`` is validated:
 
         >>> quantized_value_codes(PlainPredicateConfig("HR"), vocab)
@@ -305,8 +356,7 @@ def quantized_value_codes(
             ...
         ValueError: Unknown partial policy 'sometimes'; expected one of ['include', 'exclude'].
     """
-    if partial not in ("include", "exclude"):
-        raise ValueError(f"Unknown partial policy '{partial}'; expected one of ['include', 'exclude'].")
+    _check_partial(partial)
     if predicate.value_min is None and predicate.value_max is None:
         return []
 
@@ -316,40 +366,52 @@ def quantized_value_codes(
     out = []
     for base in matching_codes(PlainPredicateConfig(predicate.code), bins):
         for code, interval in bins[base]:
-            if _is_empty(interval):
-                continue
-            meet = _intersection(interval, constraint)
-            inside = meet == interval  # a non-empty interval equals its intersection iff it is a subset
-            if inside or (partial == "include" and not _is_empty(meet)):
+            if _meets(interval, constraint, partial):
                 out.append(code)
     return sorted(out)
 
 
-def quantized_codes(predicate: PlainPredicateConfig, vocabulary: Iterable[str]) -> list[str]:
+def quantized_codes(
+    predicate: PlainPredicateConfig,
+    vocabulary: Iterable[str],
+    partial: Literal["include", "exclude"] = "include",
+) -> list[str]:
     r"""Returns the codes a plain predicate resolves onto in a quantized (value-binned) vocabulary.
 
     An everything-is-code tokenizer joins a code with a bin of its numeric value into one code, named like
-    ``HR//value_[102.6,105.1)``, and need not keep a bare token for the code itself. Resolution is per
-    matched code:
+    ``HR//value_[102.6,105.1)``, and need not keep a bare token for the code itself. A predicate's code
+    specification is therefore read twice: *directly*, against the whole vocabulary, bin tokens included, so
+    that a predicate written against the tokenizer's own vocabulary reaches the tokens it names, matches with
+    a regex, or lists; and as a *base code*, against the codes whose bins the vocabulary holds, so that ``HR``
+    reaches ``HR``'s bins. A token that only looks like a bin, because its bounds are not numbers
+    (``NOTE//value_[low,high)``), is an ordinary code: it is matched directly and never parsed.
 
-    - A predicate with **no value constraint** takes every value-bin code of every code it matches, plus any
-      bare code it matches. A code's bins partition that code's events, so "any ``HR`` event" is exactly "an
-      ``HR`` event in one of ``HR``'s bins", together with an ``HR`` event carrying no binned value — what
-      the bare token stands for, and which ACES's unconstrained predicate accepts (its expression is the code
-      test alone, true even when ``numeric_value`` is null). This reading is exact: no assumption is made.
-    - A predicate **with** a value constraint takes the bins of a matched code that overlap the constraint
-      (``quantized_value_codes``; a bin only partly inside is included, a weakening), and not that code's
-      bare token, whose events carry no value the constraint can hold on — ACES's expression is null, not
-      true, for a null ``numeric_value``. A matched code with no bins at all contributes its bare code with
-      the constraint dropped (also a weakening).
+    - A predicate with **no value constraint** takes every bin of every base code it matches, plus every
+      token it matches directly. A code's bins partition that code's events, so "any ``HR`` event" is exactly
+      "an ``HR`` event in one of ``HR``'s bins", together with an ``HR`` event carrying no binned value —
+      what the bare token stands for, and which ACES's unconstrained predicate accepts (its expression is the
+      code test alone, true even when ``numeric_value`` is null). This reading is exact: no assumption is
+      made.
+    - A predicate **with** a value constraint takes, of the bins of a base code it matches, those whose
+      interval meets the constraint (``quantized_value_codes``, ``partial`` deciding a bin the constraint
+      only cuts through). A directly matched bin token is read the same way, by its own interval. A directly
+      matched token that is *not* a bin is taken only when its base code has no bins in the vocabulary, with
+      the constraint dropped (a weakening): the bare token of a code that also has bins carries a null
+      numeric value, which ACES's value expression does not satisfy — its expression is null, not true.
 
     Args:
         predicate: The plain predicate.
         vocabulary: The codes the model can express.
+        partial: What to do with a bin that only partly overlaps a value constraint, as in
+            ``quantized_value_codes``: include it (``"include"``, a weakening) or exclude it (``"exclude"``,
+            a strengthening). The reading is exact when both policies return the same codes.
 
     Returns:
-        The matching codes, sorted. Empty if the predicate matches no code at all, or if a value constraint
-        excludes every bin of every code it matches.
+        The matching codes, sorted and without repetition. Empty if the predicate matches no code at all, or
+        if a value constraint excludes every bin of every code it matches.
+
+    Raises:
+        ValueError: If ``partial`` is not ``"include"`` or ``"exclude"``.
 
     Examples:
         >>> vocab = ["HR", "HR//value_[-inf,100.0)", "HR//value_[100.0,inf)", "HRV", "SBP"]
@@ -370,7 +432,17 @@ def quantized_codes(predicate: PlainPredicateConfig, vocabulary: Iterable[str]) 
         >>> quantized_codes(PlainPredicateConfig(code={"any": ["HR", "SBP"]}), vocab)
         ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)', 'SBP']
 
-    A value constraint restricts a binned code to its overlapping bins and drops its bare token, while an
+    A predicate written against the tokenized vocabulary names a bin token outright, matches one with a
+    regex, or lists one beside a base code; each token is matched as the token it is:
+
+        >>> quantized_codes(PlainPredicateConfig("HR//value_[100.0,inf)"), vocab)
+        ['HR//value_[100.0,inf)']
+        >>> quantized_codes(PlainPredicateConfig(code={"regex": "^HR//value_"}), vocab)
+        ['HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)']
+        >>> quantized_codes(PlainPredicateConfig(code={"any": ["HR//value_[100.0,inf)", "SBP"]}), vocab)
+        ['HR//value_[100.0,inf)', 'SBP']
+
+    A value constraint restricts a binned code to the bins meeting it and drops its bare token, while an
     unbinned code keeps its bare token with the constraint dropped:
 
         >>> quantized_codes(PlainPredicateConfig(code={"regex": "^HR"}, value_min=100), vocab)
@@ -379,16 +451,60 @@ def quantized_codes(predicate: PlainPredicateConfig, vocabulary: Iterable[str]) 
         []
         >>> quantized_codes(PlainPredicateConfig("HR", value_min=200), ["HR//value_[0.0,100.0)"])
         []
+
+    The bare token of a code that also has bins is taken without a value constraint and dropped under one:
+    its events carry no binned value, and ACES's value expression is null, not true, for a null value:
+
+        >>> quantized_codes(PlainPredicateConfig("HR"), vocab)
+        ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)']
+        >>> quantized_codes(PlainPredicateConfig("HR", value_min=100), vocab)
+        ['HR//value_[100.0,inf)']
+
+    A directly matched bin token is read by its own interval, so ``partial`` decides one the constraint only
+    cuts through, just as it does for a bin reached through its base code:
+
+        >>> cut = PlainPredicateConfig("HR//value_[-inf,100.0)", value_min=50)
+        >>> quantized_codes(cut, vocab), quantized_codes(cut, vocab, partial="exclude")
+        (['HR//value_[-inf,100.0)'], [])
+
+    A token whose bounds are not numbers is an ordinary code. It is never parsed, so it does not disturb the
+    resolution of other predicates, and under a value constraint it behaves like any other code without bins:
+
+        >>> noted = [*vocab, "NOTE//value_[low,high)"]
+        >>> quantized_codes(PlainPredicateConfig("HR"), noted)
+        ['HR', 'HR//value_[-inf,100.0)', 'HR//value_[100.0,inf)']
+        >>> quantized_codes(PlainPredicateConfig(code={"regex": "^NOTE"}), noted)
+        ['NOTE//value_[low,high)']
+        >>> quantized_codes(PlainPredicateConfig(code={"regex": "^NOTE"}, value_min=1), noted)
+        ['NOTE//value_[low,high)']
+
+    ``partial`` is validated whether or not the predicate constrains a value:
+
+        >>> quantized_codes(PlainPredicateConfig("HR"), vocab, partial="sometimes")
+        Traceback (most recent call last):
+            ...
+        ValueError: Unknown partial policy 'sometimes'; expected one of ['include', 'exclude'].
     """
+    _check_partial(partial)
     vocabulary = list(vocabulary)
     bins = _value_bins(vocabulary)
-    base = PlainPredicateConfig(predicate.code)
-    binned = matching_codes(base, bins)
-    bare = matching_codes(base, [c for c in vocabulary if not VALUE_BIN.match(c)])
+    spec = PlainPredicateConfig(predicate.code)
+    direct = matching_codes(spec, vocabulary)  # the whole vocabulary, bin tokens included
+    base = matching_codes(spec, bins)  # the base codes whose bins the specification reaches
+
     if predicate.value_min is None and predicate.value_max is None:
-        return sorted([code for b in binned for code, _ in bins[b]] + bare)
-    unbinned_bare = [c for c in bare if c not in set(binned)]
-    return sorted(quantized_value_codes(predicate, vocabulary) + unbinned_bare)
+        return sorted({*(code for b in base for code, _ in bins[b]), *direct})
+
+    constraint = _constraint_interval(predicate)
+    intervals = {code: interval for per_base in bins.values() for code, interval in per_base}
+    out = {code for b in base for code, interval in bins[b] if _meets(interval, constraint, partial)}
+    for code in direct:
+        if code in intervals:
+            if _meets(intervals[code], constraint, partial):
+                out.add(code)
+        elif code not in bins:  # a code of its own, and one the vocabulary bins nowhere: drop the constraint
+            out.add(code)
+    return sorted(out)
 
 
 def vocabulary_matches(
@@ -455,9 +571,11 @@ def restrict_to_vocabulary(
             overlapping it included, a weakening) and not that code's bare token, while an unconstrained
             predicate takes all of the code's bins and its bare token, which is exact — a code's bins
             partition that code's events. A matched code with no bins contributes its bare code, a value
-            constraint on it dropped (a weakening). A predicate resolved this way carries no value
-            constraint; one that resolves to nothing (no matching code, or bins none of which overlap its
-            constraint) is handled per ``unmatched``.
+            constraint on it dropped (a weakening). A predicate's code specification is matched against the
+            vocabulary's tokens themselves too, so one naming a bin token — as a task written against the
+            tokenizer's own vocabulary does — resolves onto that token. A predicate resolved this way carries
+            no value constraint; one that resolves to nothing (no matching code, or bins none of which
+            overlap its constraint) is handled per ``unmatched``.
 
     Returns:
         The modified configuration.
@@ -559,6 +677,14 @@ def restrict_to_vocabulary(
         >>> with_bare = [*binned, "LAB//GLUCOSE"]
         >>> glucose(restrict_to_vocabulary(unconstrained_cfg(), with_bare, quantized_values=True)).code
         {'any': ['LAB//GLUCOSE', 'LAB//GLUCOSE//value_[0.0,200.0)', 'LAB//GLUCOSE//value_[200.0,inf)']}
+
+    A task written against the tokenized vocabulary names a bin token itself; it resolves onto that token,
+    not onto the sentinel:
+
+        >>> cfg = make_cfg()
+        >>> glucose(cfg).code, glucose(cfg).value_min = "LAB//GLUCOSE//value_[200.0,inf)", None
+        >>> glucose(restrict_to_vocabulary(cfg, binned, quantized_values=True)).code
+        'LAB//GLUCOSE//value_[200.0,inf)'
 
     A predicate matching nothing keeps its code *and* its value constraint under ``unmatched="keep"``, so it
     still matches no event the model emits; under ``"marginal"`` it becomes the sentinel. That includes a code

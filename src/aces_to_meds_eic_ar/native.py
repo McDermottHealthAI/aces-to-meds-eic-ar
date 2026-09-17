@@ -47,9 +47,9 @@ from .expression import MarginalDraw
 from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
 from .vocabulary import (
     UnmatchedPolicy,
+    _value_bins,  # the authority on which tokens are value bins, and which only look like one
     matching_codes,
     quantized_codes,
-    quantized_value_codes,
     restrict_to_vocabulary,
     vocabulary_matches,
 )
@@ -453,6 +453,18 @@ def analyze(
         >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"])
         _MARGINAL_label None None ['marginal_mixture', 'value_bins']
 
+        A task written against the tokenizer's own vocabulary names a value-bin token outright. It resolves
+        onto that token, and a value constraint on it is read against that token's own interval, exactly as
+        one reached through its base code is: exact for ``>= 100`` on ``[100.0,inf)``, a weakening for a
+        constraint the token's interval only partly satisfies:
+
+        >>> bins = ["HR//value_[-inf,100.0)", "HR//value_[100.0,inf)"]
+        >>> named = PlainPredicateConfig("HR//value_[100.0,inf)", value_min=100, value_min_inclusive=True)
+        >>> labeler_predicate(named, bins)
+        HR//value_[100.0,inf) None None []
+        >>> labeler_predicate(PlainPredicateConfig("HR//value_[-inf,100.0)", value_min=50), bins)
+        HR//value_[-inf,100.0) None None ['value_bins']
+
         A predicate with *no* value constraint is resolved onto the bins too, which is exact and needs no
         assumption: a code's bins partition that code's events, so "an ``HR`` event" is "an ``HR`` event in
         one of ``HR``'s bins", together with a bare ``HR`` token where the vocabulary keeps one. A vocabulary
@@ -588,6 +600,9 @@ def analyze(
 
     vocabulary = None if model.vocabulary is None else sorted(model.vocabulary)
     matches: dict[str, list[str]] = {}
+    # the vocabulary's value-bin tokens: a resolved token outside them denotes no bin, so no value constraint
+    # can be read on it (a bare code, or one that only looks like a bin because its bounds are not numbers)
+    bin_tokens = {code for bins in _value_bins(vocabulary or []).values() for code, _ in bins}
     if vocabulary is not None:
         # the classifier reads the vocabulary exactly as the rewriter below rewrites with it
         matches = vocabulary_matches(cfg, vocabulary, quantized_values=options.quantized_values)
@@ -624,20 +639,22 @@ def analyze(
             continue
         valued = original.value_min is not None or original.value_max is not None
         quantized = options.quantized_values
-        # per matched code: under a value constraint the bins overlapping it, or the bare code of a code
-        # without bins; unconstrained, every bin of the code (its bins partition its events) and its bare code
+        # per matched code: under a value constraint the bins meeting it, or the bare code of a code without
+        # bins; unconstrained, every bin of the code (its bins partition its events) and its bare code
         resolved: set[str] = set(matches.get(name, []))
         if valued and quantized:
-            include = set(quantized_value_codes(original, vocabulary, partial="include"))
-            exclude = set(quantized_value_codes(original, vocabulary, partial="exclude"))
-            bare = sorted(resolved - include)
+            # the rewriter's own resolution, read under both partial-overlap policies: it is exact when the
+            # two agree, and a resolved token that denotes no bin is one the constraint was dropped on
+            include = set(quantized_codes(original, vocabulary, partial="include"))
+            exclude = set(quantized_codes(original, vocabulary, partial="exclude"))
+            bare = sorted(include - bin_tokens)
             if include != exclude:
                 assumptions.add(Assumption.VALUE_BINS)
                 notes.append(
                     f"value quantization: predicate '{name}' resolved onto quantized value-bin codes; bins "
                     "partly satisfying the constraint are included (a weakening)"
                 )
-            elif include:
+            elif include & bin_tokens:
                 notes.append(f"value quantization: predicate '{name}' resolved exactly onto value-bin codes")
             if bare:
                 assumptions.add(Assumption.VALUE_BINS)

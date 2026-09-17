@@ -27,8 +27,11 @@ from aces_to_meds_eic_ar import (
 
 PT = datetime(2020, 1, 1)
 BIN = "LAB//value_[0.0,3.0)"
+# only looks like a value bin: its bounds are not numbers, so it is an ordinary code
+LOOKALIKE = "NOTE//value_[low,high)"
 MODEL = ModelSpec(Path("model"), {"vocabulary": ["A", BIN]})
 NO_LAB = ModelSpec(Path("model"), {"vocabulary": ["A"]})
+WITH_LOOKALIKE = ModelSpec(Path("model"), {"vocabulary": ["A", BIN, LOOKALIKE]})
 
 
 def lab_task(label: str, has: dict[str, str] | None = None) -> TaskExtractorConfig:
@@ -124,3 +127,48 @@ def test_an_any_list_member_held_only_as_bins_is_not_read_as_outside_the_vocabul
     assert encoded.assumptions == frozenset()
     assert encoded.query.marginals == ()
     assert encoded.query.config.plain_predicates["lab"].code == {"any": ["A", BIN]}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(BIN, id="the token itself"),
+        pytest.param({"regex": "^LAB//value_"}, id="a regex matching it"),
+        pytest.param({"any": [BIN, "LAB"]}, id="an any list naming it beside its base code"),
+    ],
+)
+def test_a_predicate_naming_a_value_bin_token_resolves_onto_that_token(code):
+    """A task written against the tokenizer's own vocabulary names its tokens, and reaches them.
+
+    The predicate's code specification is matched against the whole vocabulary, bin tokens included, so a
+    predicate naming ``LAB//value_[0.0,3.0)`` (or matching it with a regex, or listing it beside the base code
+    whose bin it is) resolves onto that token rather than onto nothing -- which would make a label raise and a
+    criterion silently read a stand-in process.
+    """
+    task = lab_task("lab")
+    task.predicates["lab"].code = code
+    encoded = encode(task, MODEL, EncodeOptions(n_samples=4))
+    assert encoded.query.config.plain_predicates["lab"].code == BIN
+    assert encoded.query.marginals == ()
+    assert encoded.assumptions == frozenset()
+    row = score(encoded, one_event_samples()).row(0, named=True)
+    assert (row["n_trajectories"], row["n_valid"], row["predicted_boolean_probability"]) == (4, 4, 0.5)
+
+
+def test_a_token_that_only_looks_like_a_value_bin_is_an_ordinary_code():
+    """A vocabulary token whose bounds are not numbers is a code, not a malformed bin.
+
+    The bin table is built over the whole vocabulary before any predicate is looked at, so such a token must
+    not be parsed: it disturbs no other predicate's resolution (the task here constrains no value at all),
+    and a predicate matching it resolves onto it as the code it is.
+    """
+    encoded = encode(lab_task("lab"), WITH_LOOKALIKE, EncodeOptions(n_samples=4))
+    assert encoded.query.config.plain_predicates["lab"].code == BIN
+    assert encoded.assumptions == frozenset()
+
+    task = lab_task("lab")
+    task.predicates["lab"].code = {"regex": "^NOTE"}
+    encoded = encode(task, WITH_LOOKALIKE, EncodeOptions(n_samples=4))
+    assert encoded.query.config.plain_predicates["lab"].code == LOOKALIKE
+    assert encoded.query.marginals == ()
+    assert encoded.assumptions == frozenset()
