@@ -127,8 +127,10 @@ P = E_{c ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c])} | scored(tau (+) x:=tau'[
 A partly matched `any` list is the disjunction of its matched set and one such process per unmatched member
 (each member its own sentinel code in the list), so that no member is silently dropped; under
 `unmatched="keep"` the unmatched members are dropped and never occur, and `unmatched="error"` refuses the
-list. An out-of-vocabulary code is one process wherever it appears: two predicates standing for the same
-code read the same stand-in events.
+list. An out-of-vocabulary code is one process wherever it appears under one value constraint (as ACES reads
+it): two predicates standing for the same code under the same constraint read the same stand-in events. Under
+different constraints the code is different events on a record (`LAB > 5` and `LAB < 3` never coincide), and
+each is its own independent process.
 
 Taking the events from another sample is what makes the predicate independent of the sample's own events
 (substituting the sample's own events of the drawn code would tie "`C` before the first `X`" to `X` having
@@ -185,7 +187,7 @@ contributes only its samples.
     at encode, and their future-only twins encode.
 - `tests/test_marginals.py`: the marginal splice on hand-built samples (donors covering the row and
     distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
-    per out-of-vocabulary code).
+    per out-of-vocabulary code under one value constraint).
 - `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression.
 - `tests/test_generation_horizon.py`: the reach of tasks that look back to guaranteed prior events (every
     inclusivity) is their longest fixed-duration path, and futures cut there label as whole ones do.

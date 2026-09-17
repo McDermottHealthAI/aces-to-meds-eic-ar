@@ -217,3 +217,63 @@ def test_donor_events_at_the_recipients_death_are_kept():
         },
     )
     assert probabilities(score(encode(after_day_4, model, options), oracle)) == {1: 0.0}
+
+
+def test_one_out_of_vocabulary_code_under_different_value_constraints_is_two_processes():
+    """``LAB > 5`` and ``LAB < 3`` are different events of one code: two independent processes, not one.
+
+    The label is a high ``LAB`` in a window that must hold no low ``LAB``. On a real record a ``LAB`` of 10
+    makes the row positive. Every stand-in code is ``A``; samples 0 and 1 of the row hold an ``A`` and sample
+    2 holds none. With three covering samples, the two marginals of a replicate take its two other samples, so
+    a replicate of sample 0 or 1 is valid exactly when the low stand-in comes from sample 2, and then the high
+    one holds an ``A``: every valid replicate is positive. Read as one process, the criterion would reject
+    exactly the replicates in which the label holds, and every valid replicate would be negative.
+    """
+    task = TaskExtractorConfig(
+        predicates={
+            "trigger_event": PlainPredicateConfig("TRIGGER"),
+            "high_lab": PlainPredicateConfig("LAB", value_min=5),
+            "low_lab": PlainPredicateConfig("LAB", value_max=3),
+        },
+        trigger=EventConfig("trigger_event"),
+        windows={
+            "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
+            "target": WindowConfig(
+                "input.end", "start + 30d", False, True, {"low_lab": "(None, 0)"}, label="high_lab"
+            ),
+        },
+    )
+    encoded = encode(task, ModelSpec(Path("model"), {"vocabulary": ["A"]}), EncodeOptions(marginal_draws=2))
+    assert [m.name for m in encoded.query.marginals] == ["high_lab", "low_lab"]
+    oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A")), sample((1, 4.0, "B"))])
+    row = score(encoded, oracle).row(0, named=True)
+    assert (row["n_trajectories"], row["n_valid"], row["predicted_boolean_probability"]) == (6, 2, 1.0)
+
+
+def test_one_out_of_vocabulary_code_under_one_value_constraint_is_one_process():
+    """Two predicates on the same code under the same constraint (as ACES reads it) are the same events.
+
+    ``x`` is ``X > 5`` with the flag unset, ``y`` is ``X > 5`` with the flag ``False``: ACES reads both as
+    exclusive. The label is ``x`` in a window up to the first ``y``, so a resolved window holds its bound,
+    which is an ``x``: every scored replicate is positive.
+    """
+    task = TaskExtractorConfig(
+        predicates={
+            "trigger_event": PlainPredicateConfig("TRIGGER"),
+            "x": PlainPredicateConfig("X", value_min=5),
+            "y": PlainPredicateConfig("X", value_min=5, value_min_inclusive=False),
+        },
+        trigger=EventConfig("trigger_event"),
+        windows={
+            "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
+            "target": WindowConfig("input.end", "start -> y", False, True, label="x"),
+        },
+    )
+    encoded = encode(
+        task, ModelSpec(Path("model"), {"vocabulary": ["A", "B"]}), EncodeOptions(marginal_draws=8)
+    )
+    assert [m.name for m in encoded.query.marginals] == ["x"]
+    oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 4.0, "A")), sample((1, 6.0, "A"))])
+    row = score(encoded, oracle).row(0, named=True)
+    assert row["n_valid"] > 0
+    assert row["predicted_boolean_probability"] == 1.0

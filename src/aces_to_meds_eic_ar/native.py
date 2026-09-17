@@ -29,6 +29,7 @@ itself), so nothing here ever returns ``None``.
 from __future__ import annotations
 
 import copy
+import math
 from contextlib import redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -44,6 +45,8 @@ from .expression import MarginalDraw
 from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
 from .vocabulary import (
     UnmatchedPolicy,
+    _constraint_interval,
+    _Interval,
     _value_constrained_codes,
     matching_codes,
     quantized_value_codes,
@@ -181,6 +184,24 @@ def _missing_members(predicate: PlainPredicateConfig, vocabulary: list[str], qua
         return []
     resolve = _value_constrained_codes if quantized else matching_codes
     return sorted(m for m in predicate.code["any"] if not resolve(replace(predicate, code=m), vocabulary))
+
+
+def _stand_in(code: str, values: _Interval) -> str:
+    """Renders the events an out-of-vocabulary stand-in process is for: a code, under a value constraint.
+
+    Examples:
+        >>> from aces.config import PlainPredicateConfig
+        >>> _stand_in("X", _constraint_interval(PlainPredicateConfig("X")))
+        'X'
+        >>> _stand_in("LAB", _constraint_interval(PlainPredicateConfig("LAB", value_min=5)))
+        'LAB with value in (5.0, inf)'
+        >>> _stand_in("LAB", _constraint_interval(PlainPredicateConfig("LAB", 1, 3, True, True)))
+        'LAB with value in [1.0, 3.0]'
+    """
+    if math.isinf(values.lo) and math.isinf(values.hi):
+        return code
+    lo, hi = "[" if values.lo_closed else "(", "]" if values.hi_closed else ")"
+    return f"{code} with value in {lo}{values.lo}, {values.hi}{hi}"
 
 
 def drop_vacuous_criteria(task_cfg: TaskExtractorConfig) -> tuple[TaskExtractorConfig, tuple[str, ...]]:
@@ -466,13 +487,51 @@ def analyze(
             assumed IID with the vocabulary: the events of an independently drawn in-vocabulary code, taken
             from an independent sample of the same row and cut at the sample's own death (marginalized by
             Monte Carlo)
-          - vocabulary: predicate 'x' stands for the same out-of-vocabulary code (X) as marginal label[X], and
-            reads the same stand-in process
+          - vocabulary: predicate 'x' stands for the same out-of-vocabulary events (X) as marginal label[X],
+            and reads the same stand-in process
         keep A X
           - vocabulary: predicate 'label' has members outside the model vocabulary (['X', 'Y']); they are
             dropped: on generated trajectories they can never occur
           - vocabulary: predicate 'x' matches no emittable code; on generated trajectories it can never occur
             (labels behave as if the event never happens)
+
+        The same events are the same code under the same value constraint, as ACES reads it (a bound is
+        inclusive only when its flag is set). One code under different constraints is different events on a
+        record, and each is its own stand-in process:
+
+        >>> labs = TaskExtractorConfig(
+        ...     predicates={
+        ...         "a": PlainPredicateConfig("A"),
+        ...         "high": PlainPredicateConfig("LAB", value_min=5),
+        ...         "also_high": PlainPredicateConfig("LAB", value_min=5, value_min_inclusive=False),
+        ...         "low": PlainPredicateConfig("LAB", value_max=3),
+        ...     },
+        ...     trigger=EventConfig("a"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "target": WindowConfig(
+        ...             "input.end", "start -> also_high", False, True, {"low": "(None, 0)"}, label="high"
+        ...         ),
+        ...     },
+        ... )
+        >>> analysis = analyze(labs, a_and_b)
+        >>> [marginal.name for marginal in analysis.marginals]
+        ['also_high', 'low']
+        >>> for name in ("also_high", "high", "low"):
+        ...     print(name, analysis.normalized.plain_predicates[name].code)
+        also_high _MARGINAL_also_high
+        high _MARGINAL_also_high
+        low _MARGINAL_low
+        >>> for note in analysis.notes[1:]:
+        ...     print(f"- {note}")
+        - vocabulary: predicate 'also_high' matches no emittable code; ...
+        - vocabulary: predicate 'high' stands for the same out-of-vocabulary events (LAB with value in (5.0,
+          inf)) as marginal also_high, and reads the same stand-in process
+        - vocabulary: predicate 'low' stands for out-of-vocabulary code LAB under another value constraint
+          (LAB with value in (-inf, 3.0)) than marginal also_high, and is read as its own independent stand-in
+          process
+        - vocabulary: predicate 'low' matches no emittable code; ...
+        - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
@@ -515,7 +574,7 @@ def analyze(
     marginals: list[MarginalDraw] = []
     refused: list[str] = []
     refused_members: dict[str, list[str]] = {}
-    by_code: dict[str | None, MarginalDraw] = {}
+    by_events: dict[tuple[str, _Interval], MarginalDraw] = {}
     pointers: dict[str, str | list[str]] = {}
     for name in referenced:
         original = task_cfg.plain_predicates.get(name)
@@ -575,22 +634,32 @@ def analyze(
                 f"Predicate '{name}' is decoded as a marginal, but the model declares an empty vocabulary to "
                 "draw its stand-in code from."
             )
-        # one process per out-of-vocabulary code wherever it appears (a regex matching nothing is its own):
-        # the matched set or one marginal process per unmatched member, so that none is silently dropped
+        # one process per out-of-vocabulary code under one value constraint wherever it appears (a regex
+        # matching nothing is its own): the matched set or one marginal process per unmatched member, so that
+        # none is silently dropped
         stands_for = missing or [original.code if isinstance(original.code, str) else None]
+        values = _constraint_interval(original)
         sentinels, shared = [], False
         for code in stands_for:
-            draw = by_code.get(code)
+            draw = None if code is None else by_events.get((code, values))
             if draw is None:
                 draw = MarginalDraw(name, tuple(vocabulary), code if missing else None)
                 marginals.append(draw)
                 if code is not None:
-                    by_code[code] = draw
+                    other = next((d for (c, _), d in by_events.items() if c == code), None)
+                    if other is not None:
+                        notes.append(
+                            f"vocabulary: predicate '{name}' stands for out-of-vocabulary code {code} under "
+                            f"another value constraint ({_stand_in(code, values)}) than marginal "
+                            f"{other.name}, and is read as its own independent stand-in process"
+                        )
+                    by_events[code, values] = draw
             elif not missing:
                 shared = True
                 notes.append(
-                    f"vocabulary: predicate '{name}' stands for the same out-of-vocabulary code ({code}) as "
-                    f"marginal {draw.name}, and reads the same stand-in process"
+                    f"vocabulary: predicate '{name}' stands for the same out-of-vocabulary events "
+                    f"({_stand_in(code, values)}) as marginal {draw.name}, and reads the same stand-in "
+                    "process"
                 )
             sentinels.append(draw.sentinel)
         pointers[name] = [*sorted(resolved), *sentinels] if missing else sentinels[0]

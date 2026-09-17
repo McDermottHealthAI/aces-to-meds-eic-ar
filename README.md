@@ -123,8 +123,9 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     marginal; an out-of-vocabulary trigger plays no part after the prediction time. Because trajectory
     sampling dominates cost, extra code draws are near-free variance reduction
     (`Var = between/N + within/(N K)`). A partly matched `any` list is its in-vocabulary members together with
-    one such process per member outside the vocabulary, and an out-of-vocabulary code is one process wherever
-    it appears. `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the
+    one such process per member outside the vocabulary, and an out-of-vocabulary code under one value
+    constraint is one process wherever it appears (under different constraints it is different events, each
+    its own process). `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the
     windows use);
 - an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
     event-bounded hops budgeted, except look-backs to prior events and searches that find the event they
@@ -240,7 +241,8 @@ every option.
 - `tests/test_marginals.py` pins, on hand-built samples, how out-of-vocabulary predicates are realized: the
     stand-in's donor is another sample covering the row (distinct for distinct marginals when there are
     enough), codes are drawn per row, events at the recipient's death are kept, a partly matched `any` list
-    keeps its missing members, and an out-of-vocabulary code is one process wherever it appears.
+    keeps its missing members, and an out-of-vocabulary code is one process wherever it appears under one value
+    constraint and one per constraint otherwise.
 - `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
     expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions).
 - `tests/test_generation_horizon.py` checks, for tasks that look back to guaranteed prior events with every
