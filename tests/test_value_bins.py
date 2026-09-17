@@ -16,6 +16,7 @@ import pytest
 from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
 
 from aces_to_meds_eic_ar import (
+    Assumption,
     EncodeOptions,
     FrameOracle,
     ModelSpec,
@@ -37,13 +38,15 @@ WITH_LOOKALIKE = ModelSpec(Path("model"), {"vocabulary": ["A", BIN, LOOKALIKE]})
 def lab_task(label: str, has: dict[str, str] | None = None) -> TaskExtractorConfig:
     """``label`` within 30 days, with the criteria ``has`` held there.
 
-    ``lab`` is any ``LAB`` and ``low_lab`` a ``LAB`` below 3.
+    ``lab`` is any ``LAB``, ``low_lab`` a ``LAB`` below 3, and ``high_lab`` a ``LAB`` above 5 -- which the
+    vocabulary's single bin ``[0.0, 3.0)`` holds no value of.
     """
     return TaskExtractorConfig(
         predicates={
             "trigger_event": PlainPredicateConfig("TRIGGER"),
             "lab": PlainPredicateConfig("LAB"),
             "low_lab": PlainPredicateConfig("LAB", value_max=3),
+            "high_lab": PlainPredicateConfig("LAB", value_min=5),
         },
         trigger=EventConfig("trigger_event"),
         windows={
@@ -172,3 +175,87 @@ def test_a_token_that_only_looks_like_a_value_bin_is_an_ordinary_code():
     assert encoded.query.config.plain_predicates["lab"].code == LOOKALIKE
     assert encoded.query.marginals == ()
     assert encoded.assumptions == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("label", "has", "valid", "probability"),
+    [
+        pytest.param(
+            "lab",
+            {"low_lab": "(1, None)", "high_lab": "(None, 0)"},
+            2,
+            1.0,
+            id="a LAB below 3, with no LAB above 5, is a LAB",
+        ),
+        pytest.param(
+            "low_lab",
+            {"lab": "(None, 0)", "high_lab": "(None, 0)"},
+            2,
+            0.0,
+            id="no LAB is no LAB below 3",
+        ),
+        pytest.param("high_lab", {"lab": "(None, 0)"}, 2, 0.0, id="no LAB is no LAB above 5"),
+        pytest.param("high_lab", {"low_lab": "(None, 0)"}, 2, 0.0, id="disjoint constraints"),
+        pytest.param("lab", {"high_lab": "(1, None)"}, 0, None, id="a LAB above 5 is never emitted"),
+    ],
+)
+def test_a_value_constraint_meeting_no_bin_never_occurs(label, has, valid, probability):
+    """``LAB > 5`` matches no bin of ``LAB``, so it can never occur -- and is no stand-in process.
+
+    The vocabulary holds ``LAB`` only as the bin ``[0.0, 3.0)``, so no event the model emits carries a
+    ``LAB`` value above 5. The predicate's *code* is in the vocabulary, so nothing here is out of vocabulary:
+    reading it as an independent stand-in would make two predicates on one binned code two processes, and
+    "no LAB is no LAB above 5" would come out positive. It is read as never occurring instead (a
+    strengthening of the value constraint, to the empty set, which ``VALUE_BINS`` names), so a criterion
+    forbidding it rejects nothing and one requiring it leaves no trajectory scored: the row abstains, which
+    is the honest answer when the conditioning event is one the model cannot emit.
+    """
+    encoded = encode(lab_task(label, has), MODEL, EncodeOptions(n_samples=4))
+    assert encoded.query.marginals == ()
+    assert encoded.assumptions == {Assumption.VALUE_BINS}
+    assert encoded.query.config.plain_predicates["high_lab"].code == "LAB"
+    assert encoded.query.config.plain_predicates["high_lab"].value_min == 5
+    assert any(
+        note.startswith("value constraint of predicate 'high_lab' (value > 5.0) meets none of the value bins")
+        and BIN in note
+        for note in encoded.notes
+    )
+    row = score(encoded, one_event_samples()).row(0, named=True)
+    assert (row["n_trajectories"], row["n_valid"], row["predicted_boolean_probability"]) == (
+        4,
+        valid,
+        probability,
+    )
+
+
+@pytest.mark.parametrize("policy", ["marginal", "keep", "error"])
+def test_a_value_constraint_meeting_no_bin_is_not_an_out_of_vocabulary_predicate(policy):
+    """Under every ``unmatched`` policy, a constraint meeting no bin of an in-vocabulary code never occurs."""
+    encoded = encode(lab_task("lab", {"high_lab": "(None, 0)"}), MODEL, EncodeOptions(unmatched=policy))
+    assert encoded.query.marginals == ()
+    assert encoded.assumptions == {Assumption.VALUE_BINS}
+
+
+@pytest.mark.parametrize("policy", ["marginal", "keep", "error"])
+def test_a_code_outside_the_vocabulary_still_follows_the_unmatched_policy(policy):
+    """A predicate whose *code* the vocabulary does not hold is out of vocabulary, constraint or not."""
+    task = lab_task("lab", {"high_lab": "(None, 0)"})
+    task.predicates["high_lab"].code = "XLAB"
+    if policy == "error":
+        with pytest.raises(ValueError, match="Predicates match no vocabulary code"):
+            encode(task, MODEL, EncodeOptions(unmatched=policy))
+        return
+    encoded = encode(task, MODEL, EncodeOptions(unmatched=policy))
+    expected = Assumption.MARGINAL_MIXTURE if policy == "marginal" else Assumption.NEVER_OCCURS
+    assert expected in encoded.assumptions
+    assert [m.name for m in encoded.query.marginals] == (["high_lab"] if policy == "marginal" else [])
+
+
+def test_an_any_list_mixing_a_missed_bin_and_a_missing_code_keeps_them_apart():
+    """A member the vocabulary bins is no stand-in; one it does not hold is still a marginal of its own."""
+    task = lab_task("lab", {"high_lab": "(1, None)"})
+    task.predicates["high_lab"].code = {"any": ["LAB", "XLAB"]}
+    encoded = encode(task, MODEL, EncodeOptions(n_samples=4))
+    assert [m.name for m in encoded.query.marginals] == ["high_lab[XLAB]"]
+    assert encoded.query.config.plain_predicates["high_lab"].code == {"any": ["_MARGINAL_high_lab//XLAB"]}
+    assert encoded.assumptions == {Assumption.MARGINAL_MIXTURE, Assumption.VALUE_BINS}

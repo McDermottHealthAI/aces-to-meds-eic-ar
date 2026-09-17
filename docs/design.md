@@ -108,8 +108,21 @@ quantized values); and a predicate read as an out-of-vocabulary stand-in drops i
 section). Each is a one-sided weakening *of the predicate*: more events satisfy it. What that does to the
 task depends on where the predicate is used — a label that is its presence in a fixed window can only gain
 positives, a criterion forbidding it rejects more trajectories, one requiring it rejects fewer, and a window
-bounded by it ends no later — so the decoded probability can move either way. Gaps in a bin tiling (values
-the constraint admits that no bin covers, which the model cannot emit) are not detected.
+bounded by it ends no later — so the decoded probability can move either way.
+
+One gap in a bin tiling *is* detected, the total one: a constraint meeting **none** of a matched code's bins.
+Some of a code's bins falling outside a constraint is exact (the bins partition the code's events, and the
+events of a bin outside the constraint really do carry a value outside it), but a constraint no bin of the
+code meets admits only values no bin covers, so no event the model emits can satisfy it. That predicate is
+read as **never occurring** — it keeps its code and its constraint, so it matches no emitted event — and the
+reading is the opposite one-sided move, a strengthening of the predicate to the empty set, which
+`VALUE_BINS` names too (with a note giving the predicate, its constraint and the bins it missed). It is *not*
+an out-of-vocabulary predicate: the vocabulary holds the code it names, so no `unmatched` policy applies to
+it (`"marginal"` draws no stand-in for it, and `"error"` does not refuse it), and two predicates on one
+binned code never become two processes — "no `LAB`" still implies "no `LAB` above 5" when the vocabulary
+bins `LAB` at `[0.0,3.0)` alone. A criterion requiring such a predicate leaves no trajectory scored, and the
+row abstains: the honest answer when the conditioning event is one the model cannot emit. Partial gaps
+(values the constraint admits that no bin covers, while some bin still meets it) are not detected.
 
 A predicate with *no* value constraint is resolved onto value bins too, and that one is exact: a code's bins
 partition that code's events, so "an `HR` event" is "an `HR` event in one of `HR`'s bins", together with a
@@ -132,9 +145,11 @@ bins nowhere — the constraint is dropped.
 
 ### Assumption 3: out-of-vocabulary predicates (`MARGINAL_MIXTURE`, `NEVER_OCCURS`)
 
-A predicate the model cannot emit (no code, value bin, or bare code of the vocabulary matches it) never
-appears on a trajectory. Under `unmatched="keep"` it is read as never occurring: it keeps its code and its
-value constraint, so it matches no emitted event. Under `unmatched="marginal"` (the default) it is read as
+A predicate whose *code* the model cannot emit (no code, value bin, or bare code of the vocabulary matches
+its code specification) never appears on a trajectory. Its value constraint plays no part in that judgement:
+a predicate whose code is in the vocabulary is in it whatever its constraint meets there (the previous
+section). Under `unmatched="keep"` an out-of-vocabulary predicate is read as never occurring: it keeps its
+code and its value constraint, so it matches no emitted event. Under `unmatched="marginal"` (the default) it is read as
 **an independent process distributed as a uniformly drawn vocabulary code**, realized at decode time: for each
 row, each of its samples, and each of `marginal_draws` draws, a code is drawn uniformly from the vocabulary
 (independently per row), that code's events are taken from an *independent sample of the same row* (another
