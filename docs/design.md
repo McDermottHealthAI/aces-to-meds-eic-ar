@@ -119,6 +119,12 @@ predicate is pointed at the sentinel:
 P = E_{c ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c])} | scored(tau (+) x:=tau'[c]) ]
 ```
 
+A partly matched `any` list is the disjunction of its matched set and one such process per unmatched member
+(each member its own sentinel code in the list), so that no member is silently dropped; under
+`unmatched="keep"` the unmatched members are dropped and never occur, and `unmatched="error"` refuses the
+list. An out-of-vocabulary code is one process wherever it appears: two predicates standing for the same
+code read the same stand-in events.
+
 Taking the events from another sample is what makes the predicate independent of the sample's own events
 (substituting the sample's own events of the drawn code would tie "`C` before the first `X`" to `X` having
 drawn `C`). Cutting at the recipient's death is what keeps the stand-in observable: nothing on a record is

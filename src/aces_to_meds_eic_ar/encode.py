@@ -68,7 +68,7 @@ class EncodedTask:
             "resolved, every criterion held)"
         )
         if self.query.marginals:
-            names = ", ".join(m.predicate for m in self.query.marginals)
+            names = ", ".join(m.name for m in self.query.marginals)
             text += f"; {names} read as uniformly drawn vocabulary codes' events from an independent sample"
         return text
 

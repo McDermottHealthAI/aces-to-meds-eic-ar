@@ -74,6 +74,8 @@ class MarginalDraw:
     Attributes:
         predicate: The plain predicate's name in the labeler configuration.
         codes: The codes the stand-in is drawn from uniformly (the model's vocabulary).
+        member: For a member of a partly matched ``any`` list, that member: the process stands in for it
+            alone, and its sentinel joins the list's in-vocabulary codes.
 
     Examples:
         >>> draw = MarginalDraw("death", ("A", "B", "C"))
@@ -83,29 +85,44 @@ class MarginalDraw:
         '_MARGINAL_death'
         >>> MarginalDraw.from_dict(draw.to_dict()) == draw
         True
+        >>> member = MarginalDraw("death", ("A", "B", "C"), member="HOSPICE")
+        >>> print(member)
+        death[HOSPICE] := events of c from an independent sample, c ~ Uniform(3 codes)
+        >>> member.sentinel, MarginalDraw.from_dict(member.to_dict()) == member
+        ('_MARGINAL_death//HOSPICE', True)
     """
 
     predicate: str
     codes: tuple[str, ...]
+    member: str | None = None
+
+    @property
+    def name(self) -> str:
+        """What the process stands in for: the predicate, or the member of its ``any`` list."""
+        return self.predicate if self.member is None else f"{self.predicate}[{self.member}]"
 
     @property
     def sentinel(self) -> str:
         """The code the spliced stand-in events carry (what the predicate is pointed at)."""
-        return f"{MARGINAL_CODE}{self.predicate}"
+        suffix = "" if self.member is None else f"//{self.member}"
+        return f"{MARGINAL_CODE}{self.predicate}{suffix}"
 
     def __str__(self) -> str:
         """Renders the draw."""
         n = len(self.codes)
-        return f"{self.predicate} := events of c from an independent sample, c ~ Uniform({n} codes)"
+        return f"{self.name} := events of c from an independent sample, c ~ Uniform({n} codes)"
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-serializable representation."""
-        return {"predicate": self.predicate, "codes": list(self.codes)}
+        d: dict[str, Any] = {"predicate": self.predicate, "codes": list(self.codes)}
+        if self.member is not None:
+            d["member"] = self.member
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> MarginalDraw:
         """Inverse of ``to_dict``."""
-        return cls(d["predicate"], tuple(d["codes"]))
+        return cls(d["predicate"], tuple(d["codes"]), d.get("member"))
 
 
 @dataclass(frozen=True)
@@ -165,10 +182,10 @@ class TrajectoryQuery:
 
     def __str__(self) -> str:
         """Renders the query as the expectation the decoder computes."""
-        splice = "".join(f" (+) {m.predicate}:=tau'[c_{m.predicate}]" for m in self.marginals)
+        splice = "".join(f" (+) {m.name}:=tau'[c_{m.name}]" for m in self.marginals)
         body = f"E[ 1{{label(tau{splice})}} | scored(tau{splice}) ]"
         if self.marginals:
-            draws = ", ".join(f"c_{m.predicate}" for m in self.marginals)
+            draws = ", ".join(f"c_{m.name}" for m in self.marginals)
             body = f"E_{{{draws} ~ Uniform(V)}} {body}"
         horizon = "unbounded" if self.horizon_days is None else f"<= {self.horizon_days:g}d"
         line = f"{body}, tau ~ model(history), horizon {horizon}, {self.n_samples} samples"

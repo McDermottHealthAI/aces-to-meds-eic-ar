@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 from io import StringIO
@@ -42,16 +42,16 @@ from aces_relaxations import normalize, print_ACES, validate_future_only
 from .expression import MarginalDraw
 from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
 from .vocabulary import (
-    MARGINAL_CODE,
     UnmatchedPolicy,
     _value_constrained_codes,
+    matching_codes,
     quantized_value_codes,
     restrict_to_vocabulary,
     vocabulary_matches,
 )
 
 if TYPE_CHECKING:
-    from aces.config import TaskExtractorConfig
+    from aces.config import PlainPredicateConfig, TaskExtractorConfig
     from aces_relaxations import NormalizedTaskConfig
 
     from .model import ModelSpec
@@ -160,6 +160,26 @@ def referenced_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
     """
     plain = {name for name in used_predicates(task_cfg) if name in task_cfg.plain_predicates}
     return plain - {task_cfg.trigger.predicate}
+
+
+def _missing_members(predicate: PlainPredicateConfig, vocabulary: list[str], quantized: bool) -> list[str]:
+    """The members of an ``any`` list that resolve onto no vocabulary code on their own (none otherwise).
+
+    Examples:
+        >>> from aces.config import PlainPredicateConfig
+        >>> vocabulary = ["A", "HR//value_[-inf,100.0)", "HR//value_[100.0,inf)"]
+        >>> _missing_members(PlainPredicateConfig({"any": ["A", "X", "HR"]}), vocabulary, quantized=False)
+        ['HR', 'X']
+        >>> high = PlainPredicateConfig({"any": ["A", "X", "HR"]}, value_min=90)
+        >>> _missing_members(high, vocabulary, quantized=True)
+        ['X']
+        >>> _missing_members(PlainPredicateConfig("X"), vocabulary, quantized=False)
+        []
+    """
+    if not (isinstance(predicate.code, dict) and "any" in predicate.code):
+        return []
+    resolve = _value_constrained_codes if quantized else matching_codes
+    return sorted(m for m in predicate.code["any"] if not resolve(replace(predicate, code=m), vocabulary))
 
 
 def drop_vacuous_criteria(task_cfg: TaskExtractorConfig) -> tuple[TaskExtractorConfig, tuple[str, ...]]:
@@ -368,6 +388,46 @@ def analyze(
         (frozenset(), ())
         >>> print(analysis.notes[1])
         vacuous criteria dropped (every trajectory meets them): target: x (0, None)
+
+        A partly matched ``any`` list keeps its in-vocabulary members, and each member outside the vocabulary
+        becomes a marginal of its own, with its own sentinel code in the list (under ``unmatched="keep"`` the
+        list is its in-vocabulary members alone). An out-of-vocabulary code is one process wherever it
+        appears: here the criterion on ``x`` reads the list's ``X``.
+
+        >>> a_x_or_y, x = PlainPredicateConfig({"any": ["A", "X", "Y"]}), PlainPredicateConfig("X")
+        >>> target = WindowConfig("input.end", "start + 30d", False, True, {"x": "(1, None)"}, label="label")
+        >>> partly = TaskExtractorConfig(
+        ...     predicates={"a": PlainPredicateConfig("A"), "label": a_x_or_y, "x": x},
+        ...     trigger=EventConfig("a"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "target": target,
+        ...     },
+        ... )
+        >>> a_and_b = ModelSpec(Path("."), {"vocabulary": ["A", "B"]})
+        >>> for policy in ("marginal", "keep"):
+        ...     analysis = analyze(partly, a_and_b, EncodeOptions(unmatched=policy))
+        ...     predicates = analysis.normalized.plain_predicates
+        ...     print(policy, predicates["label"].code, predicates["x"].code)
+        ...     for marginal in analysis.marginals:
+        ...         print(f"  {marginal.sentinel}: {marginal}")
+        ...     for note in analysis.notes[1:]:
+        ...         print(f"  - {note}")
+        marginal {'any': ['A', '_MARGINAL_label//X', '_MARGINAL_label//Y']} _MARGINAL_label//X
+          _MARGINAL_label//X: label[X] := events of c from an independent sample, c ~ Uniform(2 codes)
+          _MARGINAL_label//Y: label[Y] := events of c from an independent sample, c ~ Uniform(2 codes)
+          - vocabulary: predicate 'label' has members outside the model vocabulary (['X', 'Y']); it is read as
+            its in-vocabulary members or one marginal process per member outside it (one per code), each
+            assumed IID with the vocabulary: the events of an independently drawn in-vocabulary code, taken
+            from an independent sample of the same row and cut at the sample's own death (marginalized by
+            Monte Carlo)
+          - vocabulary: predicate 'x' stands for the same out-of-vocabulary code (X) as marginal label[X], and
+            reads the same stand-in process
+        keep A X
+          - vocabulary: predicate 'label' has members outside the model vocabulary (['X', 'Y']); they are
+            dropped: on generated trajectories they can never occur
+          - vocabulary: predicate 'x' matches no emittable code; on generated trajectories it can never occur
+            (labels behave as if the event never happens)
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
@@ -409,13 +469,17 @@ def analyze(
 
     marginals: list[MarginalDraw] = []
     refused: list[str] = []
+    refused_members: dict[str, list[str]] = {}
+    by_code: dict[str | None, MarginalDraw] = {}
+    pointers: dict[str, str | list[str]] = {}
     for name in referenced:
         original = task_cfg.plain_predicates.get(name)
         if original is None or vocabulary is None:
             continue
         valued = original.value_min is not None or original.value_max is not None
+        quantized = valued and options.quantized_values
         resolved: set[str] = set(matches.get(name, []))
-        if valued and options.quantized_values:
+        if quantized:
             # per matched code: the bins overlapping the constraint, or the bare code of a code without bins
             resolved = set(_value_constrained_codes(original, vocabulary))
             include = set(quantized_value_codes(original, vocabulary, partial="include"))
@@ -441,34 +505,74 @@ def analyze(
                 f"value constraint of predicate '{name}' dropped: every '{original.code}' event counts (a "
                 "weakening)"
             )
-        if resolved:
+        missing = _missing_members(original, vocabulary, quantized)
+        if resolved and not missing:
             continue
         if options.unmatched == "error":
-            refused.append(name)
+            if resolved:
+                refused_members[name] = missing
+            else:
+                refused.append(name)
             continue
         assumptions.add(unmatched)
-        if normalized.plain_predicates[name].code == MARGINAL_CODE:
-            if not vocabulary:
-                raise ValueError(
-                    f"Predicate '{name}' is decoded as a marginal, but the model declares an empty "
-                    "vocabulary to draw its stand-in code from."
+        outside = f"vocabulary: predicate '{name}' has members outside the model vocabulary ({missing})"
+        if options.unmatched == "keep":
+            if resolved:
+                notes.append(f"{outside}; they are dropped: on generated trajectories they can never occur")
+            else:
+                notes.append(
+                    f"vocabulary: predicate '{name}' matches no emittable code; on generated trajectories it "
+                    "can never occur (labels behave as if the event never happens)"
                 )
-            marginals.append(MarginalDraw(name, tuple(vocabulary)))
+            continue
+        if not vocabulary:
+            raise ValueError(
+                f"Predicate '{name}' is decoded as a marginal, but the model declares an empty vocabulary to "
+                "draw its stand-in code from."
+            )
+        # one process per out-of-vocabulary code wherever it appears (a regex matching nothing is its own):
+        # the matched set or one marginal process per unmatched member, so that none is silently dropped
+        stands_for = missing or [original.code if isinstance(original.code, str) else None]
+        sentinels, shared = [], False
+        for code in stands_for:
+            draw = by_code.get(code)
+            if draw is None:
+                draw = MarginalDraw(name, tuple(vocabulary), code if missing else None)
+                marginals.append(draw)
+                if code is not None:
+                    by_code[code] = draw
+            elif not missing:
+                shared = True
+                notes.append(
+                    f"vocabulary: predicate '{name}' stands for the same out-of-vocabulary code ({code}) as "
+                    f"marginal {draw.name}, and reads the same stand-in process"
+                )
+            sentinels.append(draw.sentinel)
+        pointers[name] = [*sorted(resolved), *sentinels] if missing else sentinels[0]
+        iid = (
+            "assumed IID with the vocabulary: the events of an independently drawn in-vocabulary code, taken "
+            "from an independent sample of the same row and cut at the sample's own death (marginalized by "
+            "Monte Carlo)"
+        )
+        if not missing:
+            if not shared:
+                notes.append(f"vocabulary: predicate '{name}' matches no emittable code; {iid}")
+        elif resolved:
             notes.append(
-                f"vocabulary: predicate '{name}' matches no emittable code; assumed IID with the vocabulary: "
-                "each trajectory sample is labeled with the events of an independently drawn in-vocabulary "
-                "code, taken from an independent sample of the same row and cut at the sample's own death, "
-                "standing in for it (marginalized by Monte Carlo)"
+                f"{outside}; it is read as its in-vocabulary members or one marginal process per member "
+                f"outside it (one per code), each {iid}"
             )
         else:
             notes.append(
-                f"vocabulary: predicate '{name}' matches no emittable code; on generated trajectories it can "
-                "never occur (labels behave as if the event never happens)"
+                f"vocabulary: predicate '{name}' matches no emittable code; it is read as one marginal "
+                f"process per member of its list (one per code), each {iid}"
             )
     if refused:
         raise ValueError(f"Predicates match no vocabulary code: {refused}.")
-    for marginal in marginals:
-        normalized.plain_predicates[marginal.predicate].code = marginal.sentinel
+    for name, missing in refused_members.items():
+        raise ValueError(f"Predicate '{name}' has members outside the vocabulary: {missing}.")
+    for name, code in pointers.items():
+        normalized.plain_predicates[name].code = code if isinstance(code, str) else {"any": code}
     unsatisfiable = unsatisfiable_criteria(normalized)
     if unsatisfiable:
         notes.append(
@@ -613,6 +717,21 @@ def required_assumptions(
         Traceback (most recent call last):
             ...
         ValueError: Predicates match no vocabulary code: ['label'].
+
+        An ``any`` list only some of whose members the model can emit is read as its in-vocabulary members
+        together with, per the policy, one marginal process per member outside the vocabulary (or those
+        members never occurring); ``unmatched="error"`` refuses it:
+
+        >>> death_or_hospice = task(PlainPredicateConfig({"any": ["MEDS_DEATH", "HOSPICE"]}))
+        >>> for policy in ("marginal", "keep"):
+        ...     needed = required_assumptions(death_or_hospice, sample_model, EncodeOptions(unmatched=policy))
+        ...     print(policy, sorted(map(str, needed)))
+        marginal ['marginal_mixture']
+        keep ['never_occurs']
+        >>> required_assumptions(death_or_hospice, sample_model, EncodeOptions(unmatched="error"))
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'label' has members outside the vocabulary: ['HOSPICE'].
 
         A temporal reach longer than the generated span needs the horizon; one that fits does not:
 

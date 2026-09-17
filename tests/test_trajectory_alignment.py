@@ -290,7 +290,7 @@ def to_aces(task: NativeTask, deco: Decoration) -> TaskExtractorConfig:
         members = sorted(codes)
         if len(members) == 1:
             return f"code_{members[0]}"
-        if deco.sets_as_any and not (codes & deco.oov):
+        if deco.sets_as_any:
             predicates[name] = PlainPredicateConfig({"any": members})
         else:
             predicates[name] = DerivedPredicateConfig(f"or({', '.join(f'code_{c}' for c in members)})")

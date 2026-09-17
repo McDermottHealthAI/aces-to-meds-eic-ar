@@ -119,6 +119,8 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     observable. Only predicates the windows use (criteria, labels, bounding events) count as marginal; an
     out-of-vocabulary trigger plays no part after the prediction time. Because trajectory sampling dominates
     cost, extra code draws are near-free variance reduction (`Var = between/N + within/(N K)`).
+    A partly matched `any` list is its in-vocabulary members together with one such process per member
+    outside the vocabulary, and an out-of-vocabulary code is one process wherever it appears.
     `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the windows use);
 - an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
     event-bounded hops budgeted; record-end windows unbounded).
