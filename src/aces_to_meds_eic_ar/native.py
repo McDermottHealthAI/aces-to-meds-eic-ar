@@ -181,9 +181,10 @@ def referenced_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
 def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_days: float) -> float | None:
     """How much future time can matter to any window of a (re-rooted) configuration, in days.
 
-    Walks every root-to-leaf path of the window tree summing temporal offsets; an event-bounded hop
-    contributes ``event_bound_budget_days`` (a budget, not a bound: pass ``inf`` for the exact reach), and a
-    record-end hop makes the horizon unbounded (``None``).
+    Walks every root-to-leaf path of the window tree summing temporal offsets; a forward event-bounded hop
+    contributes ``event_bound_budget_days`` (a budget, not a bound: pass ``inf`` for the exact reach), a
+    look-back hop (temporal, or to a prior event) contributes nothing, and a record-end hop makes the horizon
+    unbounded (``None``).
 
     Examples:
         >>> from aces_relaxations import normalize
@@ -191,6 +192,42 @@ def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_da
         31.0
         >>> generation_horizon_days(normalize(sample_ACES_cfg), float("inf"))
         inf
+
+        A look-back to a prior event (``end <- P``, which normalization keeps only when that event is
+        guaranteed after the prediction time) reaches no further into the future than its anchor, just as a
+        temporal look-back does: this task reaches 35 days, so a runner generating 40 determines it.
+
+        >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
+        >>> since_admission = TaskExtractorConfig(
+        ...     predicates={
+        ...         "admission": PlainPredicateConfig("ICU_ADMISSION"),
+        ...         "discharge": PlainPredicateConfig("ICU_DISCHARGE"),
+        ...         "death": PlainPredicateConfig("MEDS_DEATH"),
+        ...     },
+        ...     trigger=EventConfig("admission"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "wait": WindowConfig("input.end", "start + 5d", False, True, {"admission": "(1, None)"}),
+        ...         "target": WindowConfig("wait.end", "start + 30d", False, True, label="death"),
+        ...         "since": WindowConfig(
+        ...             "end <- admission", "target.end", True, True, has={"discharge": "(None, 0)"}
+        ...         ),
+        ...     },
+        ... )
+        >>> normalized = normalize(since_admission, allow_end_rooted=True)
+        >>> print_ACES(normalized)
+        trigger; **Prediction Time**
+        ├── (+5 days, 0:00:00) wait.end
+        │   └── (+30 days, 0:00:00) target.end; **Label: Presence of death**
+        ├── (+5 days, 0:00:00) wait_criteria.end (at least 1 admission)
+        └── (+35 days, 0:00:00) since__wait__target.end
+            └── (prior admission) since.start (at least 1 admission; no discharge)
+        >>> generation_horizon_days(normalized, 30.0), generation_horizon_days(normalized, float("inf"))
+        (35.0, 35.0)
+        >>> required_assumptions(since_admission, sample_model, generated_horizon_days=40.0)
+        frozenset()
+        >>> sorted(map(str, required_assumptions(since_admission, sample_model, generated_horizon_days=30.0)))
+        ['horizon']
     """
     root = task_cfg.window_tree
 
@@ -205,6 +242,9 @@ def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_da
                 step = 0.0
             elif getattr(bound, "end_event", "").lstrip("-").startswith("_RECORD"):
                 return None
+            elif bound.end_event.startswith("-"):
+                # a look-back to a prior event lands between the prediction time and its anchor
+                step = 0.0
             else:
                 step = event_bound_budget_days
             sub = walk(child)
