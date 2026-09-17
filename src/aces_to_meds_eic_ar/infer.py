@@ -230,7 +230,8 @@ def infer_tasks(
         The request, whose ``index`` is the union of every task's rows.
 
     Raises:
-        ValueError: If the task names differ, or the tasks were encoded for different models.
+        ValueError: If the task names differ, there are no tasks, or the tasks were encoded for different
+            models.
 
     Examples:
         >>> encoded = encode(sample_ACES_cfg, sample_model)
@@ -238,11 +239,17 @@ def infer_tasks(
         Traceback (most recent call last):
             ...
         ValueError: Task names differ between tasks and indexes: ['t'] vs [].
+        >>> infer_tasks({}, {})
+        Traceback (most recent call last):
+            ...
+        ValueError: An inference request needs at least one task.
     """
     if sorted(encoded) != sorted(index_dfs):
         raise ValueError(
             f"Task names differ between tasks and indexes: {sorted(encoded)} vs {sorted(index_dfs)}."
         )
+    if not encoded:
+        raise ValueError("An inference request needs at least one task.")
     models = {id(e.model): e.model for e in encoded.values()}
     if len({m.model_dir for m in models.values()}) > 1:
         raise ValueError("Every task of a shared request must be encoded for the same model.")
