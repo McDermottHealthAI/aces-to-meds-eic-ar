@@ -180,3 +180,9 @@ contributes only its samples.
 - `tests/test_end_to_end_property.py`: arbitrary configurations, synthetic models, and indexes run end to
     end through synthetic trajectories; configurations built to read before the prediction time are rejected
     at encode, and their future-only twins encode.
+- `tests/test_marginals.py`: the marginal splice on hand-built samples (donors covering the row and
+    distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
+    per out-of-vocabulary code).
+- `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression.
+- `tests/test_bundle_contract.py`: the bundle `infer` writes and `decode_bundle` reads (index dtypes, shared
+    multi-task bundles, the README's bundle table).

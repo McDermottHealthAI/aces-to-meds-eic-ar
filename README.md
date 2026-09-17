@@ -236,6 +236,14 @@ every option.
 - `tests/test_end_to_end_property.py` runs arbitrary configurations, synthetic models, and indexes end to
     end through synthetic trajectories, and checks that configurations built to read before the prediction
     time are rejected while their future-only twins encode.
+- `tests/test_marginals.py` pins, on hand-built samples, how out-of-vocabulary predicates are realized: the
+    stand-in's donor is another sample covering the row (distinct for distinct marginals when there are
+    enough), codes are drawn per row, events at the recipient's death are kept, a partly matched `any` list
+    keeps its missing members, and an out-of-vocabulary code is one process wherever it appears.
+- `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
+    expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions).
+- `tests/test_bundle_contract.py` checks what `infer` writes against what `decode_bundle` reads: index time
+    units and time zones, a shared multi-task bundle decoded task by task, and this README's bundle table.
 - Doctests in the package's modules, this README, and `docs/` run with the suite (`uv run pytest`);
     `tests/test_docs.py` checks that the docs pages are collected.
 
