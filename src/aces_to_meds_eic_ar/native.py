@@ -41,7 +41,7 @@ from aces.types import ANY_EVENT_COLUMN, TemporalWindowBounds, ToEventWindowBoun
 from aces_relaxations import normalize, predicate_expr, print_ACES, validate_future_only
 
 from .expression import MarginalDraw
-from .labeler import unsatisfiable_criteria
+from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria
 from .vocabulary import (
     MARGINAL_CODE,
     UnmatchedPolicy,
@@ -176,6 +176,46 @@ def referenced_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
         else:
             plain.add(name)
     return plain - {task_cfg.trigger.predicate}
+
+
+def drop_vacuous_criteria(task_cfg: TaskExtractorConfig) -> tuple[TaskExtractorConfig, tuple[str, ...]]:
+    """Removes the criteria every trajectory meets (at least zero, with no upper bound).
+
+    Such a criterion cannot change a label, but its predicate would still count as one the task uses.
+
+    Returns:
+        A copy of the configuration without them, and the dropped criteria described.
+
+    Examples:
+        >>> cfg, dropped = drop_vacuous_criteria(sample_ACES_cfg)
+        >>> dropped, cfg.windows["gap"].has == sample_ACES_cfg.windows["gap"].has
+        ((), True)
+        >>> sample_ACES_cfg.windows["gap"].has["icu_discharge"] = (0, None)
+        >>> sample_ACES_cfg.windows["target"].has["_ANY_EVENT"] = (None, None)
+        >>> cfg, dropped = drop_vacuous_criteria(sample_ACES_cfg)
+        >>> dropped
+        ('gap: icu_discharge (0, None)', 'target: _ANY_EVENT (None, None)')
+        >>> sorted(cfg.windows["gap"].has), cfg.windows["target"].has
+        (['discharge_or_death', 'icu_admission'], {})
+    """
+
+    def vacuous(lo: int | None, hi: int | None) -> bool:
+        return (lo is None or lo <= 0) and hi is None
+
+    dropped = tuple(
+        f"{window}: {predicate} ({lo}, {hi})"
+        for window, config in task_cfg.windows.items()
+        for predicate, (lo, hi) in config.has.items()
+        if vacuous(lo, hi)
+    )
+    if not dropped:
+        return copy.deepcopy(task_cfg), dropped
+    d = config_to_dict(task_cfg)
+    for name, window in task_cfg.windows.items():
+        d["windows"][name]["has"] = {
+            predicate: f"({lo}, {hi})" for predicate, (lo, hi) in window.has.items() if not vacuous(lo, hi)
+        }
+    return config_from_dict(d), dropped
 
 
 def generation_horizon_days(task_cfg: TaskExtractorConfig, event_bound_budget_days: float) -> float | None:
@@ -321,14 +361,39 @@ def analyze(
         HR 100 None ['never_occurs']
         >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"])
         _MARGINAL_label None None ['marginal_mixture']
+
+        A criterion every trajectory meets (at least zero events, here of a predicate the model cannot emit)
+        cannot change a label: it is dropped before normalizing, and needs no assumption and no marginal:
+
+        >>> vacuous = TaskExtractorConfig(
+        ...     predicates={
+        ...         "admission": PlainPredicateConfig("ICU_ADMISSION"),
+        ...         "death": PlainPredicateConfig("MEDS_DEATH"),
+        ...         "x": PlainPredicateConfig("X"),
+        ...     },
+        ...     trigger=EventConfig("admission"),
+        ...     windows={
+        ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...         "target": WindowConfig(
+        ...             "input.end", "start + 30d", False, True, has={"x": "(0, None)"}, label="death"
+        ...         ),
+        ...     },
+        ... )
+        >>> analysis = analyze(vacuous, sample_model)
+        >>> analysis.assumptions, analysis.marginals
+        (frozenset(), ())
+        >>> print(analysis.notes[1])
+        vacuous criteria dropped (every trajectory meets them): target: x (0, None)
     """
     options = options or EncodeOptions()
     validate_future_only(task_cfg)
-    cfg = copy.deepcopy(task_cfg)
     notes: list[str] = [
         "conditions are KEPT: trajectories failing a criterion are rejected at decode time rather than the "
         "criterion being dropped"
     ]
+    cfg, vacuous = drop_vacuous_criteria(task_cfg)
+    if vacuous:
+        notes.append(f"vacuous criteria dropped (every trajectory meets them): {'; '.join(vacuous)}")
     assumptions: set[Assumption] = set()
     unmatched = Assumption.MARGINAL_MIXTURE if options.unmatched == "marginal" else Assumption.NEVER_OCCURS
 
