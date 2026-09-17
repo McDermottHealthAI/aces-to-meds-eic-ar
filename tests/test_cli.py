@@ -48,9 +48,12 @@ def test_encode_and_decode_clis(sample_task_criteria_fp: Path, tmp_path: Path):
         "metadata.json",
         "relaxation_report.md",
         "task_tree.txt",
+        "vocabulary.json",
         "inference_command.sh",
     ):
         assert (out / name).is_file(), f"missing {name}"
+    vocabulary = json.loads((out / "vocabulary.json").read_text())
+    assert vocabulary == ["ICU_ADMISSION", "ICU_DISCHARGE", "MEDS_DEATH"]
     query = json.loads((out / "query.json").read_text())
     assert query["horizon_days"] == 31.0
     assert json.loads((out / "request.json").read_text())["n_samples"] == 2

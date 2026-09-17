@@ -7,6 +7,9 @@ request: generation depends only on ``(subject_id, prediction_time)`` and the ge
 runner samples the union of every task's rows once (``tasks/<name>/`` holds each task's own files) and each
 task is decoded by labeling the SAME shared trajectories with its own query.
 
+The bundle also records the codes the model can emit (``vocabulary.json``, when the model declares them),
+which the query's predicates were restricted to.
+
 The runner fills the bundle's ``trajectories/`` directory with one parquet per sampled trajectory index
 (``0.parquet``, ``1.parquet``, ...; split subdirectories are allowed), each holding every index row's sampled
 future as MEDS-like events (``subject_id``, ``prediction_time``, ``time``, ``code``, ``numeric_value``), and
@@ -37,6 +40,7 @@ METADATA_FILENAME = "metadata.json"
 REPORT_FILENAME = "relaxation_report.md"
 INFERENCE_COMMAND_FILENAME = "inference_command.sh"
 REQUEST_FILENAME = "request.json"
+VOCABULARY_FILENAME = "vocabulary.json"
 TASKS_DIRNAME = "tasks"
 
 
@@ -61,13 +65,16 @@ class InferenceRequest:
         ...     out = request.write(tmp)
         ...     print_directory(out)
         ...     print(json.loads((out / "request.json").read_text())["terminal_codes"])
+        ...     print(json.loads((out / "vocabulary.json").read_text()) == sorted(sample_model.vocabulary))
         ├── index.parquet
         ├── metadata.json
         ├── query.json
         ├── relaxation_report.md
         ├── request.json
-        └── task_tree.txt
+        ├── task_tree.txt
+        └── vocabulary.json
         ['MEDS_DEATH']
+        True
 
     Several tasks share one request; the runner samples the union of their rows once, as far as the
     farthest-reaching task needs:
@@ -82,19 +89,28 @@ class InferenceRequest:
         ├── index.parquet
         ├── metadata.json
         ├── request.json
-        └── tasks
-            ├── a
-            │   ├── index.parquet
-            │   ├── metadata.json
-            │   ├── query.json
-            │   ├── relaxation_report.md
-            │   └── task_tree.txt
-            └── b
-                ├── index.parquet
-                ├── metadata.json
-                ├── query.json
-                ├── relaxation_report.md
-                └── task_tree.txt
+        ├── tasks
+        │   ├── a
+        │   │   ├── index.parquet
+        │   │   ├── metadata.json
+        │   │   ├── query.json
+        │   │   ├── relaxation_report.md
+        │   │   └── task_tree.txt
+        │   └── b
+        │       ├── index.parquet
+        │       ├── metadata.json
+        │       ├── query.json
+        │       ├── relaxation_report.md
+        │       └── task_tree.txt
+        └── vocabulary.json
+
+    A model that declares no vocabulary writes no ``vocabulary.json``:
+
+        >>> unrestricted = encode(sample_ACES_cfg, ModelSpec(Path("model")))
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     print(sorted(p.name for p in infer(unrestricted, index).write(tmp).iterdir()))
+        ['index.parquet', 'metadata.json', 'query.json', 'relaxation_report.md', 'request.json',
+         'task_tree.txt']
     """
 
     tasks: dict[str, tuple[EncodedTask, pl.DataFrame]]
@@ -175,6 +191,8 @@ class InferenceRequest:
             (output_dir / METADATA_FILENAME).write_text(json.dumps(metadata, indent=2))
             for name in self.tasks:
                 self._write_task(name, output_dir / TASKS_DIRNAME / name)
+        if self.model.vocabulary is not None:
+            (output_dir / VOCABULARY_FILENAME).write_text(json.dumps(sorted(self.model.vocabulary), indent=2))
         write_inference_command(self.model, output_dir)
         return output_dir
 

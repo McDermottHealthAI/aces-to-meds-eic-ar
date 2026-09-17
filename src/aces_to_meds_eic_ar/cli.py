@@ -59,7 +59,7 @@ def run_encode(cfg: DictConfig) -> Path:
         ...     print(sorted(p.name for p in out.iterdir()))
         ...     print(json.loads((out / "request.json").read_text())["n_samples"])
         ['index.parquet', 'metadata.json', 'query.json', 'relaxation_report.md', 'request.json',
-         'task_tree.txt']
+         'task_tree.txt', 'vocabulary.json']
         4
     """
     model = ModelSpec.from_dir(cfg.model_dir)

@@ -139,15 +139,17 @@ terminal codes, or none, in its `metadata.json` (`"terminal_codes": [...]`) or p
 `infer(encoded, index_df).write(dir)` (or `infer_tasks({...}, {...})` for several tasks sharing one
 generation pass) writes:
 
-| File                   | Contents                                                                                             |
-| ---------------------- | ---------------------------------------------------------------------------------------------------- |
-| `index.parquet`        | The validated index rows (the union of every task's, for a shared request).                          |
-| `request.json`         | `n_samples` per row, the advisory `horizon_days`, the terminal codes, the task names, the row count. |
-| `query.json`           | The evaluable query: the labeler configuration, the marginals, the formula, assumptions, and notes.  |
-| `relaxation_report.md` | The human-readable record of the encoding.                                                           |
-| `task_tree.txt`        | The labeler configuration rendered as a tree.                                                        |
-| `inference_command.sh` | The model's `inference_command_template`, rendered (when its metadata has one).                      |
-| `tasks/<name>/...`     | For a shared request: each task's own index, query, report, and tree.                                |
+| File                   | Contents                                                                                                                                                                      |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `index.parquet`        | The validated index rows (the union of every task's, for a shared request).                                                                                                   |
+| `request.json`         | `n_samples` per row, the advisory `horizon_days`, the terminal codes, the task names, the row count.                                                                          |
+| `query.json`           | The evaluable query: the labeler configuration, the marginals, the formula, assumptions, and notes.                                                                           |
+| `relaxation_report.md` | The human-readable record of the encoding.                                                                                                                                    |
+| `task_tree.txt`        | The labeler configuration rendered as a tree.                                                                                                                                 |
+| `metadata.json`        | The model and its directory, the task name, row count, whether the index carries labels, samples, horizon, and assumptions (for a shared request: the model and the request). |
+| `vocabulary.json`      | The codes the model can emit, which the query's predicates were restricted to (when the model declares a vocabulary).                                                         |
+| `inference_command.sh` | The model's `inference_command_template`, rendered (when its metadata has one).                                                                                               |
+| `tasks/<name>/...`     | For a shared request: each task's own index, query, report, tree, and metadata.                                                                                               |
 
 Generation is owned by the model's environment. Any runner satisfying the contract works: read
 `index.parquet` (+ `request.json`), sample `n_samples` futures per row, and fill the bundle's
