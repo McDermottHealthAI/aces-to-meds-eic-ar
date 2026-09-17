@@ -21,6 +21,7 @@ from .encode import EncodedTask, Query
 from .expression import (
     COUNT_COLUMNS,
     N_TRAJECTORIES,
+    QUERY_FILENAME,
     BundleOracle,
     DecodeOptions,
     TrajectoryQuery,
@@ -97,6 +98,48 @@ def decode(
     return probabilities
 
 
+def task_dir(bundle_dir: str | Path, task: str | None = None) -> Path:
+    """The directory holding a bundle task's ``query.json`` and ``index.parquet``.
+
+    Args:
+        bundle_dir: The bundle directory.
+        task: The task name, for a multi-task bundle.
+
+    Raises:
+        FileNotFoundError: If ``bundle_dir`` is not a directory.
+        ValueError: If ``task`` is missing for a multi-task bundle, or names no task of it.
+
+    Examples:
+        >>> tmp = tempfile.TemporaryDirectory()
+        >>> bundle = Path(tmp.name)
+        >>> for name in ("a", "b"):
+        ...     _ = encode(sample_ACES_cfg, sample_model).write_query(bundle / "tasks" / name)
+        >>> task_dir(bundle, "a").relative_to(bundle)
+        PosixPath('tasks/a')
+        >>> task_dir(bundle)
+        Traceback (most recent call last):
+            ...
+        ValueError: ... holds several tasks; pass task= one of ['a', 'b'].
+        >>> task_dir(bundle, "c")
+        Traceback (most recent call last):
+            ...
+        ValueError: No task 'c' in ...; its tasks are ['a', 'b'].
+        >>> tmp.cleanup()
+    """
+    bundle_dir = Path(bundle_dir)
+    if not bundle_dir.is_dir():
+        raise FileNotFoundError(f"Expected a bundle directory; got {bundle_dir}.")
+    query_dir = bundle_dir if task is None else bundle_dir / TASKS_DIRNAME / task
+    if not (query_dir / QUERY_FILENAME).is_file():
+        tasks_dir = bundle_dir / TASKS_DIRNAME
+        names = sorted(d.name for d in tasks_dir.iterdir() if d.is_dir()) if tasks_dir.is_dir() else []
+        if task is None and names:
+            raise ValueError(f"{bundle_dir} holds several tasks; pass task= one of {names}.")
+        if task is not None:
+            raise ValueError(f"No task '{task}' in {bundle_dir}; its tasks are {names}.")
+    return query_dir
+
+
 def score_bundle(
     bundle_dir: str | Path, options: DecodeOptions | None = None, task: str | None = None
 ) -> pl.DataFrame:
@@ -130,9 +173,7 @@ def score_bundle(
         (1, 1, 1, 1.0)
     """
     bundle_dir = Path(bundle_dir)
-    if not bundle_dir.is_dir():
-        raise FileNotFoundError(f"Expected a bundle directory; got {bundle_dir}.")
-    query_dir = bundle_dir if task is None else bundle_dir / TASKS_DIRNAME / task
+    query_dir = task_dir(bundle_dir, task)
     query = Query.read(query_dir)
     index_filter = None if task is None else pl.read_parquet(query_dir / INDEX_FILENAME)
     oracle = BundleOracle.of_bundle(bundle_dir, index_filter)
@@ -234,7 +275,8 @@ def decode_bundle(
         ``predicted_boolean_value`` appended (nulls where the model abstained).
 
     Raises:
-        ValueError: If the index is malformed or some index row has no trajectories.
+        ValueError: If the index is malformed, some index row has no trajectories, or ``task`` is missing for
+            a multi-task bundle (or names no task of it).
 
     Examples:
         >>> encoded = encode(sample_ACES_cfg, sample_model)
@@ -265,8 +307,7 @@ def decode_bundle(
     """
     bundle_dir = Path(bundle_dir)
     if index_df is None:
-        index_dir = bundle_dir if task is None else bundle_dir / TASKS_DIRNAME / task
-        index_df = pl.read_parquet(index_dir / INDEX_FILENAME)
+        index_df = pl.read_parquet(task_dir(bundle_dir, task) / INDEX_FILENAME)
     index_df = validate_index(index_df)
     scores = score_bundle(bundle_dir, options, task)
     return attach_predictions(index_df, scores, threshold)

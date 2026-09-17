@@ -5,8 +5,17 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
 
-from aces_to_meds_eic_ar import ModelSpec, decode_bundle, encode, infer, infer_tasks
+from aces_to_meds_eic_ar import (
+    DecodeOptions,
+    EncodeOptions,
+    ModelSpec,
+    decode_bundle,
+    encode,
+    infer,
+    infer_tasks,
+)
 
 PT = datetime(2020, 1, 1, 12)
 
@@ -82,3 +91,106 @@ def test_readme_bundle_table_lists_every_file_infer_writes(sample_ACES_cfg, tmp_
                 written.add("tasks/<name>/..." if parts[0] == "tasks" else parts[0])
     readme = Path(__file__).parents[1] / "README.md"
     assert bundle_table_files(readme) == written
+
+
+def shared_bundle_task(label: PlainPredicateConfig, days: int) -> TaskExtractorConfig:
+    """``label`` within ``days`` after a one-day input window from an ICU admission."""
+    return TaskExtractorConfig(
+        predicates={"admission": PlainPredicateConfig("ICU_ADMISSION"), "label": label},
+        trigger=EventConfig("admission"),
+        windows={
+            "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+            "target": WindowConfig("input.end", f"start + {days}d", False, True, label="label"),
+        },
+    )
+
+
+def test_shared_bundle_decodes_each_task_on_its_own_rows(tmp_path: Path):
+    """``infer_tasks`` then ``decode_bundle(task=...)``: each task labels the shared trajectories of its rows.
+
+    The tasks read the vocabulary differently (a code in it, a value constraint on value bins, a code outside
+    it decoded as a marginal) and their indexes overlap. Each task's decode equals decoding a bundle of that
+    task alone over the same trajectories.
+    """
+    vocabulary = [
+        "ICU_ADMISSION",
+        "ICU_DISCHARGE",
+        "MEDS_DEATH",
+        "HR//value_[-inf,100.0)",
+        "HR//value_[100.0,inf)",
+    ]
+    model = ModelSpec(Path("model"), {"vocabulary": vocabulary})
+    options = EncodeOptions(n_samples=2, marginal_draws=4)
+    tasks = {
+        "death_7d": shared_bundle_task(PlainPredicateConfig("MEDS_DEATH"), 7),
+        "death_14d": shared_bundle_task(PlainPredicateConfig("MEDS_DEATH"), 14),
+        "high_hr": shared_bundle_task(
+            PlainPredicateConfig("HR", value_min=100, value_min_inclusive=True), 14
+        ),
+        "hospice": shared_bundle_task(PlainPredicateConfig("HOSPICE"), 14),
+    }
+    encoded = {name: encode(cfg, model, options) for name, cfg in tasks.items()}
+    assert [str(a) for a in encoded["hospice"].assumptions] == ["marginal_mixture"]
+    assert not encoded["high_hr"].assumptions
+
+    def index(*subjects: int) -> pl.DataFrame:
+        return pl.DataFrame({"subject_id": list(subjects), "prediction_time": [PT] * len(subjects)})
+
+    indexes = {
+        "death_7d": index(1, 2),
+        "death_14d": index(2, 3),
+        "high_hr": index(1, 3),
+        "hospice": index(1, 2, 3),
+    }
+
+    def events(*rows: tuple[int, float, str]) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "subject_id": [s for s, _, _ in rows],
+                "prediction_time": [PT] * len(rows),
+                "time": [PT + timedelta(days=d) for _, d, _ in rows],
+                "code": [c for _, _, c in rows],
+                "numeric_value": [None] * len(rows),
+            },
+            schema_overrides={"numeric_value": pl.Float64},
+        )
+
+    samples = [
+        events(
+            (1, 2.0, "HR//value_[100.0,inf)"),
+            (1, 3.0, "ICU_DISCHARGE"),
+            (2, 10.0, "MEDS_DEATH"),
+            (3, 1.0, "HR//value_[-inf,100.0)"),
+        ),
+        events((1, 5.0, "MEDS_DEATH"), (2, 2.0, "ICU_DISCHARGE"), (3, 4.0, "HR//value_[100.0,inf)")),
+    ]
+    decode_options = DecodeOptions(seed=3)
+
+    shared = infer_tasks(encoded, indexes).write(tmp_path / "shared")
+    (shared / "trajectories").mkdir()
+    for i, frame in enumerate(samples):
+        frame.write_parquet(shared / "trajectories" / f"{i}.parquet")
+    assert pl.read_parquet(shared / "index.parquet")["subject_id"].to_list() == [1, 2, 3]
+
+    decoded = {}
+    for name in tasks:
+        predictions = decode_bundle(shared, options=decode_options, task=name)
+        assert predictions.select("subject_id", "prediction_time").equals(indexes[name])
+        alone = infer(encoded[name], indexes[name]).write(tmp_path / name)
+        (alone / "trajectories").mkdir()
+        for i, frame in enumerate(samples):
+            frame.join(indexes[name], on=["subject_id", "prediction_time"], how="semi").write_parquet(
+                alone / "trajectories" / f"{i}.parquet"
+            )
+        assert predictions.equals(decode_bundle(alone, options=decode_options)), name
+        decoded[name] = predictions["predicted_boolean_probability"].to_list()
+
+    assert decoded["death_7d"] == [0.5, 0.0]
+    assert decoded["death_14d"] == [0.5, 0.0]
+    assert decoded["high_hr"] == [0.5, 0.5]
+    assert len(decoded["hospice"]) == 3
+
+    with pytest.raises(ValueError, match=r"holds several tasks; pass task= one of \['death_14d', 'death_7d'"):
+        decode_bundle(shared)
+    with pytest.raises(ValueError, match=r"No task 'death_30d'"):
+        decode_bundle(shared, task="death_30d")
