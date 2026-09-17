@@ -14,8 +14,10 @@ cannot say:
 - **Value bins** (:attr:`Assumption.VALUE_BINS`): a value-constrained predicate is resolved onto every value
   bin overlapping its constraint, read as ACES reads it (a bound is inclusive only when its flag says so).
   When a bin only partly satisfies the constraint, when a matched code has no value bins (it is read as its
-  bare code), or without quantized values (the bare code), part of the constraint is dropped: a one-sided
-  weakening.
+  bare code), without quantized values (the bare code), or on a predicate read as an out-of-vocabulary
+  stand-in (whose events are another code's, so nothing can be asked of this code's values), part of the
+  constraint is dropped: a one-sided weakening of the predicate, whose effect on the task depends on where
+  the predicate is used.
 - **Out-of-vocabulary predicates** (:attr:`Assumption.MARGINAL_MIXTURE`, :attr:`Assumption.NEVER_OCCURS`): a
   predicate the model cannot emit is decoded as an independent process distributed as a uniformly drawn
   vocabulary code, or as never occurring, per ``EncodeOptions.unmatched``.
@@ -29,7 +31,6 @@ itself), so nothing here ever returns ``None``.
 from __future__ import annotations
 
 import copy
-import math
 from contextlib import redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -45,8 +46,6 @@ from .expression import MarginalDraw
 from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
 from .vocabulary import (
     UnmatchedPolicy,
-    _constraint_interval,
-    _Interval,
     _value_constrained_codes,
     matching_codes,
     quantized_value_codes,
@@ -66,7 +65,8 @@ class Assumption(StrEnum):
 
     Attributes:
         HORIZON: The task can look past the generated span.
-        VALUE_BINS: A value constraint is resolved onto bins (or a bare code) that only partly satisfy it.
+        VALUE_BINS: A value constraint is resolved onto bins (or a bare code) that only partly satisfy it, or
+            dropped (on a bare code, or on an out-of-vocabulary predicate's stand-in).
         MARGINAL_MIXTURE: An out-of-vocabulary predicate is read as an independent uniform copy of a
             vocabulary code's process.
         NEVER_OCCURS: An out-of-vocabulary predicate is read as never occurring.
@@ -95,7 +95,8 @@ class EncodeOptions:
             horizon.
         unmatched: Out-of-vocabulary predicate policy: ``"marginal"`` (the predicate is an independent process
             distributed as a uniformly drawn vocabulary code, realized at decode time from an independent
-            sample's events), ``"keep"`` (the predicate can never match a generated event), or ``"error"``.
+            sample's events, its own value constraint dropped), ``"keep"`` (the predicate keeps its code and
+            value constraint, and can never match a generated event), or ``"error"``.
         quantized_values: Whether to resolve value-constrained predicates onto the vocabulary's quantized
             value-bin codes (``HR//value_[100.0,120.0)``) that overlap the constraint (a matched code the
             vocabulary holds without bins is read as its bare code); otherwise the constraint is dropped.
@@ -186,22 +187,26 @@ def _missing_members(predicate: PlainPredicateConfig, vocabulary: list[str], qua
     return sorted(m for m in predicate.code["any"] if not resolve(replace(predicate, code=m), vocabulary))
 
 
-def _stand_in(code: str, values: _Interval) -> str:
-    """Renders the events an out-of-vocabulary stand-in process is for: a code, under a value constraint.
+def _value_constraint(predicate: PlainPredicateConfig) -> str:
+    """Renders a value constraint as ACES reads it: a bound is inclusive only when its flag is set.
 
     Examples:
         >>> from aces.config import PlainPredicateConfig
-        >>> _stand_in("X", _constraint_interval(PlainPredicateConfig("X")))
-        'X'
-        >>> _stand_in("LAB", _constraint_interval(PlainPredicateConfig("LAB", value_min=5)))
-        'LAB with value in (5.0, inf)'
-        >>> _stand_in("LAB", _constraint_interval(PlainPredicateConfig("LAB", 1, 3, True, True)))
-        'LAB with value in [1.0, 3.0]'
+        >>> _value_constraint(PlainPredicateConfig("LAB", value_min=5))
+        'value > 5.0'
+        >>> _value_constraint(PlainPredicateConfig("LAB", value_max=3, value_max_inclusive=True))
+        'value <= 3.0'
+        >>> _value_constraint(PlainPredicateConfig("LAB", 1, 3, True, False))
+        '1.0 <= value < 3.0'
     """
-    if math.isinf(values.lo) and math.isinf(values.hi):
-        return code
-    lo, hi = "[" if values.lo_closed else "(", "]" if values.hi_closed else ")"
-    return f"{code} with value in {lo}{values.lo}, {values.hi}{hi}"
+    lo, hi = predicate.value_min, predicate.value_max
+    lower = "<=" if predicate.value_min_inclusive else "<"
+    upper = "<=" if predicate.value_max_inclusive else "<"
+    if lo is None:
+        return f"value {upper} {float(hi)}"
+    if hi is None:
+        return f"value {'>=' if predicate.value_min_inclusive else '>'} {float(lo)}"
+    return f"{float(lo)} {lower} value {upper} {float(hi)}"
 
 
 def drop_vacuous_criteria(task_cfg: TaskExtractorConfig) -> tuple[TaskExtractorConfig, tuple[str, ...]]:
@@ -405,9 +410,11 @@ def analyze(
         - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
 
         What the labeler reads for a value-constrained predicate: the value bins overlapping the constraint;
-        the bare code, the constraint dropped, for a code the vocabulary holds without bins; and, for a
-        predicate the vocabulary cannot express at all under ``unmatched="keep"``, the original code *and*
-        constraint (so that it matches no emitted event, as the never-occurs reading says):
+        the bare code, the constraint dropped, for a code the vocabulary holds without bins; for a predicate
+        the vocabulary cannot express at all, the original code *and* constraint under ``unmatched="keep"``
+        (so that it matches no emitted event, as the never-occurs reading says), or a stand-in sentinel with
+        the constraint dropped under ``unmatched="marginal"`` (:attr:`Assumption.VALUE_BINS` again: a
+        stand-in's events are another code's, so no constraint on this code's values can be honoured):
 
         >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
         >>> def labeler_predicate(label_pred, vocabulary, **options):
@@ -434,7 +441,7 @@ def analyze(
         >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"], unmatched="keep")
         HR 100 None ['never_occurs']
         >>> labeler_predicate(hr_above_100, ["ICU_ADMISSION", "SBP"])
-        _MARGINAL_label None None ['marginal_mixture']
+        _MARGINAL_label None None ['marginal_mixture', 'value_bins']
 
         A criterion every trajectory meets (at least zero events, here of a predicate the model cannot emit)
         cannot change a label: it is dropped before normalizing, and needs no assumption and no marginal:
@@ -491,50 +498,56 @@ def analyze(
             assumed IID with the vocabulary: the events of an independently drawn in-vocabulary code, taken
             from an independent sample of the same row and cut at the sample's own death (marginalized by
             Monte Carlo)
-          - vocabulary: predicate 'x' stands for the same out-of-vocabulary events (X) as marginal label[X],
-            and reads the same stand-in process
+          - vocabulary: predicate 'x' stands for the same out-of-vocabulary code (X) as marginal label[X], and
+            reads the same stand-in process
         keep A X
           - vocabulary: predicate 'label' has members outside the model vocabulary (['X', 'Y']); they are
             dropped: on generated trajectories they can never occur
           - vocabulary: predicate 'x' matches no emittable code; on generated trajectories it can never occur
             (labels behave as if the event never happens)
 
-        The same events are the same code under the same value constraint, as ACES reads it (a bound is
-        inclusive only when its flag is set). One code under different constraints is different events on a
-        record, and each is its own stand-in process:
+        Every predicate standing for one out-of-vocabulary code reads one stand-in process, whatever value
+        constraint it carries. A stand-in's events are a drawn vocabulary code's, so their numeric values say
+        nothing about the values of the code the predicate names: no constraint can be honoured on one, and
+        each is dropped (:attr:`Assumption.VALUE_BINS`). ``LAB``, ``LAB > 5`` and ``LAB <= 3`` are therefore
+        the same events here, as any ``LAB`` above 5 is a ``LAB`` on a record too:
 
         >>> labs = TaskExtractorConfig(
         ...     predicates={
         ...         "a": PlainPredicateConfig("A"),
+        ...         "lab": PlainPredicateConfig("LAB"),
         ...         "high": PlainPredicateConfig("LAB", value_min=5),
-        ...         "also_high": PlainPredicateConfig("LAB", value_min=5, value_min_inclusive=False),
-        ...         "low": PlainPredicateConfig("LAB", value_max=3),
+        ...         "low": PlainPredicateConfig("LAB", value_max=3, value_max_inclusive=True),
         ...     },
         ...     trigger=EventConfig("a"),
         ...     windows={
         ...         "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
         ...         "target": WindowConfig(
-        ...             "input.end", "start -> also_high", False, True, {"low": "(None, 0)"}, label="high"
+        ...             "input.end", "start -> low", False, True, {"high": "(1, None)"}, label="lab"
         ...         ),
         ...     },
         ... )
         >>> analysis = analyze(labs, a_and_b)
         >>> [marginal.name for marginal in analysis.marginals]
-        ['also_high', 'low']
-        >>> for name in ("also_high", "high", "low"):
+        ['high']
+        >>> for name in ("high", "lab", "low"):
         ...     print(name, analysis.normalized.plain_predicates[name].code)
-        also_high _MARGINAL_also_high
-        high _MARGINAL_also_high
-        low _MARGINAL_low
+        high _MARGINAL_high
+        lab _MARGINAL_high
+        low _MARGINAL_high
+        >>> sorted(map(str, analysis.assumptions))
+        ['horizon', 'marginal_mixture', 'value_bins']
         >>> for note in analysis.notes[1:]:
         ...     print(f"- {note}")
-        - vocabulary: predicate 'also_high' matches no emittable code; ...
-        - vocabulary: predicate 'high' stands for the same out-of-vocabulary events (LAB with value in (5.0,
-          inf)) as marginal also_high, and reads the same stand-in process
-        - vocabulary: predicate 'low' stands for out-of-vocabulary code LAB under another value constraint
-          (LAB with value in (-inf, 3.0)) than marginal also_high, and is read as its own independent stand-in
-          process
-        - vocabulary: predicate 'low' matches no emittable code; ...
+        - vocabulary: predicate 'high' matches no emittable code; ...
+        - value constraint of predicate 'high' (value > 5.0) dropped on its stand-in process for LAB: a
+          stand-in's events are a drawn vocabulary code's, whose values say nothing about the constrained
+          code's, so every stand-in event counts (a weakening)
+        - vocabulary: predicate 'lab' stands for the same out-of-vocabulary code (LAB) as marginal high, and
+          reads the same stand-in process
+        - vocabulary: predicate 'low' stands for the same out-of-vocabulary code (LAB) as marginal high, and
+          reads the same stand-in process
+        - value constraint of predicate 'low' (value <= 3.0) dropped on its stand-in process for LAB: ...
         - event-bounded hop(s) budgeted at 30.0 days each in the advisory generation horizon
     """
     options = options or EncodeOptions()
@@ -578,7 +591,7 @@ def analyze(
     marginals: list[MarginalDraw] = []
     refused: list[str] = []
     refused_members: dict[str, list[str]] = {}
-    by_events: dict[tuple[str, _Interval], MarginalDraw] = {}
+    by_code: dict[str, MarginalDraw] = {}
     pointers: dict[str, str | list[str]] = {}
     for name in referenced:
         original = task_cfg.plain_predicates.get(name)
@@ -638,32 +651,23 @@ def analyze(
                 f"Predicate '{name}' is decoded as a marginal, but the model declares an empty vocabulary to "
                 "draw its stand-in code from."
             )
-        # one process per out-of-vocabulary code under one value constraint wherever it appears (a regex
-        # matching nothing is its own): the matched set or one marginal process per unmatched member, so that
-        # none is silently dropped
+        # one process per out-of-vocabulary code wherever it appears, whatever the value constraints on it (a
+        # regex matching nothing is its own): the matched set or one marginal process per unmatched member, so
+        # that none is silently dropped
         stands_for = missing or [original.code if isinstance(original.code, str) else None]
-        values = _constraint_interval(original)
         sentinels, shared = [], False
         for code in stands_for:
-            draw = None if code is None else by_events.get((code, values))
+            draw = None if code is None else by_code.get(code)
             if draw is None:
                 draw = MarginalDraw(name, tuple(vocabulary), code if missing else None)
                 marginals.append(draw)
                 if code is not None:
-                    other = next((d for (c, _), d in by_events.items() if c == code), None)
-                    if other is not None:
-                        notes.append(
-                            f"vocabulary: predicate '{name}' stands for out-of-vocabulary code {code} under "
-                            f"another value constraint ({_stand_in(code, values)}) than marginal "
-                            f"{other.name}, and is read as its own independent stand-in process"
-                        )
-                    by_events[code, values] = draw
+                    by_code[code] = draw
             elif not missing:
                 shared = True
                 notes.append(
-                    f"vocabulary: predicate '{name}' stands for the same out-of-vocabulary events "
-                    f"({_stand_in(code, values)}) as marginal {draw.name}, and reads the same stand-in "
-                    "process"
+                    f"vocabulary: predicate '{name}' stands for the same out-of-vocabulary code ({code}) as "
+                    f"marginal {draw.name}, and reads the same stand-in process"
                 )
             sentinels.append(draw.sentinel)
         pointers[name] = [*sorted(resolved), *sentinels] if missing else sentinels[0]
@@ -684,6 +688,17 @@ def analyze(
             notes.append(
                 f"vocabulary: predicate '{name}' matches no emittable code; it is read as one marginal "
                 f"process per member of its list (one per code), each {iid}"
+            )
+        if valued:
+            # a stand-in's events are a drawn vocabulary code's: their values say nothing about this code's
+            assumptions.add(Assumption.VALUE_BINS)
+            codes = missing or ([original.code] if stands_for[0] else [])
+            stand_ins = f" for {', '.join(codes)}" if codes else ""
+            notes.append(
+                f"value constraint of predicate '{name}' ({_value_constraint(original)}) dropped on its "
+                f"stand-in process{'es' if len(sentinels) > 1 else ''}{stand_ins}: a stand-in's events are a "
+                "drawn vocabulary code's, whose values say nothing about the constrained code's, so every "
+                "stand-in event counts (a weakening)"
             )
     if refused:
         raise ValueError(f"Predicates match no vocabulary code: {refused}.")

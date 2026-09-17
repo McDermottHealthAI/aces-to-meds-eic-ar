@@ -11,7 +11,15 @@ import polars as pl
 import pytest
 from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
 
-from aces_to_meds_eic_ar import DecodeOptions, EncodeOptions, FrameOracle, ModelSpec, encode, score
+from aces_to_meds_eic_ar import (
+    Assumption,
+    DecodeOptions,
+    EncodeOptions,
+    FrameOracle,
+    ModelSpec,
+    encode,
+    score,
+)
 
 PT = datetime(2020, 1, 1)
 
@@ -219,19 +227,15 @@ def test_donor_events_at_the_recipients_death_are_kept():
     assert probabilities(score(encode(after_day_4, model, options), oracle)) == {1: 0.0}
 
 
-def test_one_out_of_vocabulary_code_under_different_value_constraints_is_two_processes():
-    """``LAB > 5`` and ``LAB < 3`` are different events of one code: two independent processes, not one.
+def lab_task(label: str, criterion: str, constraint: str) -> TaskExtractorConfig:
+    """``label`` within 30 days, with ``criterion`` held to ``constraint`` there; every predicate is ``LAB``.
 
-    The label is a high ``LAB`` in a window that must hold no low ``LAB``. On a real record a ``LAB`` of 10
-    makes the row positive. Every stand-in code is ``A``; samples 0 and 1 of the row hold an ``A`` and sample
-    2 holds none. With three covering samples, the two marginals of a replicate take its two other samples, so
-    a replicate of sample 0 or 1 is valid exactly when the low stand-in comes from sample 2, and then the high
-    one holds an ``A``: every valid replicate is positive. Read as one process, the criterion would reject
-    exactly the replicates in which the label holds, and every valid replicate would be negative.
+    ``lab`` is any ``LAB``, ``high_lab`` a ``LAB`` above 5, and ``low_lab`` a ``LAB`` below 3.
     """
-    task = TaskExtractorConfig(
+    return TaskExtractorConfig(
         predicates={
             "trigger_event": PlainPredicateConfig("TRIGGER"),
+            "lab": PlainPredicateConfig("LAB"),
             "high_lab": PlainPredicateConfig("LAB", value_min=5),
             "low_lab": PlainPredicateConfig("LAB", value_max=3),
         },
@@ -239,19 +243,72 @@ def test_one_out_of_vocabulary_code_under_different_value_constraints_is_two_pro
         windows={
             "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
             "target": WindowConfig(
-                "input.end", "start + 30d", False, True, {"low_lab": "(None, 0)"}, label="high_lab"
+                "input.end", "start + 30d", False, True, {criterion: constraint}, label=label
             ),
         },
     )
-    encoded = encode(task, ModelSpec(Path("model"), {"vocabulary": ["A"]}), EncodeOptions(marginal_draws=2))
-    assert [m.name for m in encoded.query.marginals] == ["high_lab", "low_lab"]
+
+
+@pytest.mark.parametrize(
+    ("label", "criterion", "constraint", "valid", "probability"),
+    [
+        pytest.param("lab", "high_lab", "(1, None)", 4, 1.0, id="a LAB above 5 is a LAB"),
+        pytest.param("high_lab", "lab", "(None, 0)", 2, 0.0, id="no LAB is no LAB above 5"),
+        pytest.param("high_lab", "low_lab", "(None, 0)", 2, 0.0, id="disjoint constraints, dropped"),
+    ],
+)
+def test_an_out_of_vocabulary_code_is_one_process_whatever_the_value_constraints_on_it(
+    label, criterion, constraint, valid, probability
+):
+    """Every predicate standing for ``LAB`` reads one stand-in process, its value constraint dropped.
+
+    A stand-in's events are those of a drawn vocabulary code, whose values say nothing about ``LAB``'s, so no
+    value constraint can be honoured on one: each is dropped (``VALUE_BINS``), and the predicates on ``LAB``
+    are the same events. A ``LAB`` above 5 in the window is then a ``LAB`` in it, and a window without a
+    ``LAB`` holds no ``LAB`` above 5, as on every record; ``LAB > 5`` without ``LAB < 3`` reads as a ``LAB``
+    without a ``LAB``. Independent processes per constraint would give neither.
+
+    Every stand-in code is ``A``; samples 0 and 1 of the row hold an ``A`` and sample 2 holds none. With one
+    marginal and two draws, a replicate takes its stand-in from each of the other two samples in turn.
+    """
+    encoded = encode(
+        lab_task(label, criterion, constraint),
+        ModelSpec(Path("model"), {"vocabulary": ["A"]}),
+        EncodeOptions(marginal_draws=2),
+    )
+    assert [m.name for m in encoded.query.marginals] == ["high_lab"]
+    assert encoded.assumptions == {Assumption.MARGINAL_MIXTURE, Assumption.VALUE_BINS}
+    assert any(
+        note.startswith("value constraint of predicate 'high_lab' (value > 5.0) dropped on its stand-in")
+        for note in encoded.notes
+    )
     oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A")), sample((1, 4.0, "B"))])
     row = score(encoded, oracle).row(0, named=True)
-    assert (row["n_trajectories"], row["n_valid"], row["predicted_boolean_probability"]) == (6, 2, 1.0)
+    assert (row["n_trajectories"], row["n_valid"], row["predicted_boolean_probability"]) == (
+        6,
+        valid,
+        probability,
+    )
+
+
+def test_under_keep_out_of_vocabulary_predicates_keep_their_value_constraints():
+    """Under ``unmatched="keep"`` there is no stand-in: each predicate keeps its code and value constraint."""
+    encoded = encode(
+        lab_task("high_lab", "low_lab", "(None, 0)"),
+        ModelSpec(Path("model"), {"vocabulary": ["A"]}),
+        EncodeOptions(unmatched="keep"),
+    )
+    assert encoded.query.marginals == ()
+    assert encoded.assumptions == {Assumption.NEVER_OCCURS}
+    predicates = encoded.query.config.plain_predicates
+    assert (predicates["high_lab"].code, predicates["high_lab"].value_min) == ("LAB", 5)
+    assert (predicates["low_lab"].code, predicates["low_lab"].value_max) == ("LAB", 3)
+    oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A"))])
+    assert probabilities(score(encoded, oracle)) == {1: 0.0}
 
 
 def test_one_out_of_vocabulary_code_under_one_value_constraint_is_one_process():
-    """Two predicates on the same code under the same constraint (as ACES reads it) are the same events.
+    """Two predicates on the same code under the same constraint are one process, as on a record.
 
     ``x`` is ``X > 5`` with the flag unset, ``y`` is ``X > 5`` with the flag ``False``: ACES reads both as
     exclusive. The label is ``x`` in a window up to the first ``y``, so a resolved window holds its bound,

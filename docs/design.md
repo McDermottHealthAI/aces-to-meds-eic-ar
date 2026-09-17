@@ -102,10 +102,14 @@ constraint. Both are intervals of the real line: the constraint as ACES reads it
 when its `value_min_inclusive` / `value_max_inclusive` flag is set, so `value_min=100` means `> 100`), and
 each bin with its own brackets (infinite ends open). The reading is exact when every overlapping bin lies
 inside the constraint (`>= 100` against `[100.0,120.0)`). A bin that only partly satisfies it is included
-(a bound inside a bin, or `> 100` against `[100.0,120.0)`, which holds 100), and a matched code the
-vocabulary holds without value bins is read as its bare code with the constraint dropped (as every code is
-without quantized values): a one-sided weakening, positive-biased. Gaps in a bin tiling (values the
-constraint admits that no bin covers, which the model cannot emit) are not detected.
+(a bound inside a bin, or `> 100` against `[100.0,120.0)`, which holds 100); a matched code the vocabulary
+holds without value bins is read as its bare code with the constraint dropped (as every code is without
+quantized values); and a predicate read as an out-of-vocabulary stand-in drops its constraint too (the next
+section). Each is a one-sided weakening *of the predicate*: more events satisfy it. What that does to the
+task depends on where the predicate is used — a label that is its presence in a fixed window can only gain
+positives, a criterion forbidding it rejects more trajectories, one requiring it rejects fewer, and a window
+bounded by it ends no later — so the decoded probability can move either way. Gaps in a bin tiling (values
+the constraint admits that no bin covers, which the model cannot emit) are not detected.
 
 ### Assumption 3: out-of-vocabulary predicates (`MARGINAL_MIXTURE`, `NEVER_OCCURS`)
 
@@ -127,10 +131,15 @@ P = E_{c ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c])} | scored(tau (+) x:=tau'[
 A partly matched `any` list is the disjunction of its matched set and one such process per unmatched member
 (each member its own sentinel code in the list), so that no member is silently dropped; under
 `unmatched="keep"` the unmatched members are dropped and never occur, and `unmatched="error"` refuses the
-list. An out-of-vocabulary code is one process wherever it appears under one value constraint (as ACES reads
-it): two predicates standing for the same code under the same constraint read the same stand-in events. Under
-different constraints the code is different events on a record (`LAB > 5` and `LAB < 3` never coincide), and
-each is its own independent process.
+list. An out-of-vocabulary code is one process wherever it appears: every predicate standing for that code
+reads the same stand-in events, whatever value constraint it carries. A stand-in's events are those of
+another (drawn) vocabulary code, so their numeric values say nothing about this code's values and no
+constraint on them can be honoured: the constraint of a predicate read as a stand-in is dropped, which is the
+one-sided weakening `VALUE_BINS` names (the encoding declares it alongside `MARGINAL_MIXTURE`, with a note
+naming the predicate and the dropped constraint). `LAB`, `LAB > 5` and `LAB < 3` are therefore one process
+here, so that a `LAB > 5` in a window is a `LAB` in it and a window without a `LAB` holds no `LAB > 5`, as on
+a record. Under `unmatched="keep"` nothing of this applies: the predicate keeps its code and its constraint,
+and never matches.
 
 Taking the events from another sample is what makes the predicate independent of the sample's own events
 (substituting the sample's own events of the drawn code would tie "`C` before the first `X`" to `X` having
@@ -189,7 +198,7 @@ contributes only its samples.
     at encode, and their future-only twins encode.
 - `tests/test_marginals.py`: the marginal splice on hand-built samples (donors covering the row and
     distinct per marginal, codes drawn per row, events at death kept, partly matched `any` lists, one process
-    per out-of-vocabulary code under one value constraint).
+    per out-of-vocabulary code whatever the value constraints on it, which the stand-in drops).
 - `tests/test_vocabulary_property.py`: value-bin resolution against ACES's value-constraint expression.
 - `tests/test_generation_horizon.py`: the reach of tasks that look back to guaranteed prior events (every
     inclusivity) is their longest fixed-duration path, and futures cut there label as whole ones do.

@@ -86,13 +86,13 @@ where `label` is ACES's reading of the task on the trajectory and `scored` means
 and every criterion holds. `encode` names the **assumptions** under which that expectation is the task's
 answer, as a set (empty when the task is natively expressible):
 
-| `Assumption`       | When                                                                                                                  | What is assumed                                                                                                                   |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| *(empty)*          | in-vocabulary predicates, value constraints every overlapping value bin satisfies, resolves within the generated span | nothing: each trajectory's label is the literal one                                                                               |
-| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span                                | what was not generated would not have changed the label                                                                           |
-| `VALUE_BINS`       | a value constraint a value bin only partly satisfies, or on a code without value bins                                 | partly satisfying bins (or every event of the bare code) count as satisfying it (a one-sided weakening)                           |
-| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`, the default)                                              | it is a uniformly drawn vocabulary code's process on an independent future of the same row, observed until the trajectory's death |
-| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                                               | it never happens (the predicate keeps its code and value constraint, so it matches no emitted event)                              |
+| `Assumption`       | When                                                                                                                                                                     | What is assumed                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| *(empty)*          | in-vocabulary predicates, value constraints every overlapping value bin satisfies, resolves within the generated span                                                    | nothing: each trajectory's label is the literal one                                                                                                                                                          |
+| `HORIZON`          | an event-bounded window or gap, a record-end window, or a temporal reach past the span                                                                                   | what was not generated would not have changed the label                                                                                                                                                      |
+| `VALUE_BINS`       | a value constraint a value bin only partly satisfies, one on a code without value bins, or one dropped (on a bare code, or on an out-of-vocabulary predicate's stand-in) | partly satisfying bins (or every event of the bare code, or of the stand-in) count as satisfying it: a one-sided weakening of the predicate, whose effect on the task depends on where the predicate is used |
+| `MARGINAL_MIXTURE` | a predicate outside the vocabulary (`unmatched="marginal"`, the default)                                                                                                 | it is a uniformly drawn vocabulary code's process on an independent future of the same row, observed until the trajectory's death                                                                            |
+| `NEVER_OCCURS`     | a predicate outside the vocabulary (`unmatched="keep"`)                                                                                                                  | it never happens (the predicate keeps its code and value constraint, so it matches no emitted event)                                                                                                         |
 
 Death needs nothing: a trajectory that ends at death is what the task would see on the real record, so the
 three death questions that MOTOR's output cannot determine (a code within a window, given survival through
@@ -123,10 +123,12 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     marginal; an out-of-vocabulary trigger plays no part after the prediction time. Because trajectory
     sampling dominates cost, extra code draws are near-free variance reduction
     (`Var = between/N + within/(N K)`). A partly matched `any` list is its in-vocabulary members together with
-    one such process per member outside the vocabulary, and an out-of-vocabulary code under one value
-    constraint is one process wherever it appears (under different constraints it is different events, each
-    its own process). `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the
-    windows use);
+    one such process per member outside the vocabulary, and an out-of-vocabulary code is one process wherever
+    it appears, whatever value constraints the predicates standing for it carry: a stand-in's events are
+    another (drawn) code's, whose values say nothing about this code's, so the constraint of a predicate read
+    as a stand-in is dropped (`VALUE_BINS`, with a note naming the predicate and the constraint).
+    `unmatched: keep` retains the never-occurs reading, with the predicate's code and constraint untouched,
+    and `error` refuses (only a predicate the windows use);
 - an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
     event-bounded hops budgeted, except look-backs to prior events and searches that find the event they
     start from, which reach no further than their anchor; record-end windows unbounded).
@@ -241,8 +243,8 @@ every option.
 - `tests/test_marginals.py` pins, on hand-built samples, how out-of-vocabulary predicates are realized: the
     stand-in's donor is another sample covering the row (distinct for distinct marginals when there are
     enough), codes are drawn per row, events at the recipient's death are kept, a partly matched `any` list
-    keeps its missing members, and an out-of-vocabulary code is one process wherever it appears under one value
-    constraint and one per constraint otherwise.
+    keeps its missing members, and an out-of-vocabulary code is one process wherever it appears, whatever the
+    value constraints on it (which its stand-in drops, `keep` aside).
 - `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
     expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions).
 - `tests/test_generation_horizon.py` checks, for tasks that look back to guaranteed prior events with every
