@@ -111,7 +111,9 @@ def restrict_windows(
 def normalize_events(events: pl.DataFrame) -> pl.DataFrame:
     """Casts a trajectory frame's columns to what ACES reads: naive microsecond times, float values.
 
-    Only the columns present are cast; a frame with events but no ``numeric_value`` column gets a null one.
+    Only the columns present are cast; a frame with events but no ``numeric_value`` column gets a null one. A
+    time-zone-aware time becomes its naive UTC time, as the index's ``prediction_time`` does
+    (:func:`~aces_to_meds_eic_ar.schema.validate_index`), so that the two join.
 
     Examples:
         >>> frame = pl.DataFrame({
@@ -121,6 +123,9 @@ def normalize_events(events: pl.DataFrame) -> pl.DataFrame:
         >>> normalize_events(frame).schema
         Schema({'subject_id': Int64, 'prediction_time': Datetime(time_unit='us', time_zone=None),
                 'time': Datetime(time_unit='us', time_zone=None), 'code': String, 'numeric_value': Float64})
+        >>> in_new_york = frame.with_columns(pl.col("time").dt.replace_time_zone("America/New_York"))
+        >>> normalize_events(in_new_york)["time"].to_list()
+        [datetime.datetime(2020, 1, 2, 5, 0)]
     """
     out = events
     if CODE in out.columns and NUMERIC_VALUE not in out.columns:
@@ -135,7 +140,7 @@ def normalize_events(events: pl.DataFrame) -> pl.DataFrame:
             continue
         expr = pl.col(col)
         if isinstance(out.schema[col], pl.Datetime) and out.schema[col].time_zone is not None:
-            expr = expr.dt.replace_time_zone(None)
+            expr = expr.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
         casts.append(expr.cast(pl.Datetime("us")))
     return out.with_columns(casts)
 
