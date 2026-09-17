@@ -235,6 +235,8 @@ every option.
     the label code, the case conditional-independence relaxations get provably wrong) is honored natively.
 - `tests/test_end_to_end_property.py` runs arbitrary configurations, synthetic models, and indexes end to
     end through synthetic trajectories, and checks that non-future-only configurations are rejected.
+- Doctests in the package's modules, this README, and `docs/` run with the suite (`uv run pytest`);
+    `tests/test_docs.py` checks that the docs pages are collected.
 
 ## Repository management
 

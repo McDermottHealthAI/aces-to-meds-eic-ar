@@ -21,6 +21,42 @@ converter's assumptions are all about what a sample cannot say:
 | `MARGINAL_MIXTURE` | a predicate outside the vocabulary, decoded as marginal                                                                                                             | the predicate's events are a uniformly drawn vocabulary code's events on an independent future of the same row, observed until this trajectory's death                        |
 | `NEVER_OCCURS`     | a predicate outside the vocabulary, decoded as never occurring (`unmatched="keep"`)                                                                                 | the event never happens (the predicate keeps its code and value constraint, so it matches no emitted event)                                                                   |
 
+For example, over a vocabulary with two heart-rate bins split at 100: a death label needs nothing; a label
+`HR >= 100` is exact on the bin `[100.0,inf)`, while `HR > 100` (ACES's reading when `value_min_inclusive` is
+unset) is a weakening, as that bin holds 100; a code outside the vocabulary is a marginal mixture; and a
+30-day window over a 20-day generated span needs the horizon:
+
+```pycon
+>>> from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
+>>> from aces_to_meds_eic_ar import ModelSpec, required_assumptions
+>>> vocabulary = ["ICU_ADMISSION", "MEDS_DEATH", "HR//value_[-inf,100.0)", "HR//value_[100.0,inf)"]
+>>> model = ModelSpec(Path("model"), {"vocabulary": vocabulary})
+>>> def task(label):
+...     return TaskExtractorConfig(
+...         predicates={"admission": PlainPredicateConfig("ICU_ADMISSION"), "label": label},
+...         trigger=EventConfig("admission"),
+...         windows={
+...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+...             "target": WindowConfig("input.end", "start + 30d", False, True, label="label"),
+...         },
+...     )
+>>> for label in (
+...     PlainPredicateConfig("MEDS_DEATH"),
+...     PlainPredicateConfig("HR", value_min=100, value_min_inclusive=True),
+...     PlainPredicateConfig("HR", value_min=100),
+...     PlainPredicateConfig("HOSPICE"),
+... ):
+...     print(sorted(map(str, required_assumptions(task(label), model, generated_horizon_days=30.0))))
+[]
+[]
+['value_bins']
+['marginal_mixture']
+>>> death = task(PlainPredicateConfig("MEDS_DEATH"))
+>>> sorted(map(str, required_assumptions(death, model, generated_horizon_days=20.0)))
+['horizon']
+
+```
+
 These are a **set**, not a ladder: a task may need any combination. Death needs nothing. A generated
 trajectory that ends at death is exactly what the task would see on the real record, so precursors, and the
 three death questions (a code within a window, given survival through it, given death inside it), are
