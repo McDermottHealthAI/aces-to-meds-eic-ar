@@ -6,7 +6,8 @@ two prediction times per subject. A random future-only ACES configuration is ext
 itself. The same configuration is encoded for a model whose vocabulary is the world's, the index is every
 trigger row with a non-empty true future, and the "sampled trajectories" are each row's own true future (one
 sample per row). The decode must then agree with ACES exactly: a row is scored (``n_valid == 1``) exactly when
-ACES extracts it, and its probability is that row's ACES label.
+ACES extracts it, and its probability is that row's ACES label. An example in which ACES extracts no row is
+checked like any other: the decode must then score none.
 
 A trajectory frame cannot represent an empty future (a row with no events is absent from the frame, and a row
 absent from every sample cannot be decoded), and a real index never holds a row whose record ends before its
@@ -208,7 +209,6 @@ def test_own_future_decodes_to_the_aces_label(case, seed):
 
     data = simulate(codes, rates, edges, terminal, np.random.default_rng(seed))
     labels = extract(cfg, data)
-    assume(labels.height > 0)
     keys = ["subject_id", "prediction_time"]
     triggers = (
         data.filter(pl.col("code") == "TRIGGER")
@@ -234,6 +234,9 @@ def test_own_future_decodes_to_the_aces_label(case, seed):
         "prediction_time",
         (pl.col("predicted_boolean_probability") > 0.5).alias("boolean_value"),
     )
+    labels = labels.select(*keys, pl.col("boolean_value").cast(pl.Boolean))
+    # when ACES extracts nothing (criteria no row meets, or no label window resolving), nothing may be scored
+    event("ACES extracts no row" if labels.is_empty() else "ACES extracts some rows")
     disagreements = (
         scored.join(labels, on=keys, how="full", coalesce=True)
         .filter(pl.col("boolean_value").ne_missing(pl.col("boolean_value_right")))
@@ -243,5 +246,9 @@ def test_own_future_decodes_to_the_aces_label(case, seed):
         f"ACES extracts {labels.height} row(s), the decode scores {scored.height}; first disagreements "
         f"(decode vs ACES):\n{disagreements}\ntask:\n{encoded.task_tree}"
     )
+    assert predictions.select(keys).equals(index.select(keys))
     assert (predictions["n_trajectories"] == 1).all()
-    event(f"rows: {labels.height} of {index.height} extracted")
+    assert (predictions["n_determinable"] >= predictions["n_valid"]).all()
+    assert (predictions["predicted_boolean_probability"].is_not_null() == (predictions["n_valid"] > 0)).all()
+    if labels.height:
+        event(f"extracted: {'all' if labels.height == index.height else 'some'} rows")
