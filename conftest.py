@@ -111,6 +111,7 @@ def _setup_doctest_namespace(
             "sample_ACES_cfg": sample_ACES_cfg,
             "sample_model": sample_model,
             "ModelSpec": ModelSpec,
+            "TaskExtractorConfig": TaskExtractorConfig,
             "print_ACES": print_ACES,
         }
     )

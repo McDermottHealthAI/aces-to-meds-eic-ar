@@ -36,12 +36,11 @@ from enum import StrEnum
 from io import StringIO
 from typing import TYPE_CHECKING
 
-from aces.config import DerivedPredicateConfig, TaskExtractorConfig
-from aces.types import ANY_EVENT_COLUMN, TemporalWindowBounds, ToEventWindowBounds
-from aces_relaxations import normalize, predicate_expr, print_ACES, validate_future_only
+from aces.types import TemporalWindowBounds
+from aces_relaxations import normalize, print_ACES, validate_future_only
 
 from .expression import MarginalDraw
-from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria
+from .labeler import config_from_dict, config_to_dict, unsatisfiable_criteria, used_predicates
 from .vocabulary import (
     MARGINAL_CODE,
     UnmatchedPolicy,
@@ -52,6 +51,7 @@ from .vocabulary import (
 )
 
 if TYPE_CHECKING:
+    from aces.config import TaskExtractorConfig
     from aces_relaxations import NormalizedTaskConfig
 
     from .model import ModelSpec
@@ -158,23 +158,7 @@ def referenced_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
         >>> sorted(referenced_predicates(normalize(sample_ACES_cfg)))
         ['death', 'icu_admission', 'icu_discharge']
     """
-    names: set[str] = set()
-    for window in task_cfg.windows.values():
-        names.update(window.has)
-        if window.label:
-            names.add(window.label)
-    for node in task_cfg.window_nodes.values():
-        bound = getattr(node, "endpoint_expr", None)
-        if isinstance(bound, ToEventWindowBounds) and not bound.end_event.lstrip("-").startswith("_RECORD"):
-            names.add(bound.end_event.lstrip("-"))
-    plain: set[str] = set()
-    for name in names:
-        if name == ANY_EVENT_COLUMN:
-            continue
-        if isinstance(task_cfg.predicates[name], DerivedPredicateConfig):
-            plain.update(predicate_expr(task_cfg, name).leaves)
-        else:
-            plain.add(name)
+    plain = {name for name in used_predicates(task_cfg) if name in task_cfg.plain_predicates}
     return plain - {task_cfg.trigger.predicate}
 
 
@@ -408,6 +392,20 @@ def analyze(
         )
     normalized = normalize(cfg, allow_end_rooted=True)
     referenced = sorted(referenced_predicates(normalized))
+    for name in referenced:
+        original = task_cfg.plain_predicates[name]
+        if original.static:
+            raise ValueError(
+                f"Predicate '{name}' is static (a subject-level fact): a sampled future holds no static "
+                "events, so the labeler cannot evaluate it. A static predicate can only select the cohort, "
+                "which the index does."
+            )
+        if original.other_cols:
+            columns = sorted(original.other_cols)
+            raise ValueError(
+                f"Predicate '{name}' matches on other columns ({columns}): a sampled future holds only "
+                "codes, numeric values and times, so the labeler cannot evaluate it."
+            )
 
     marginals: list[MarginalDraw] = []
     refused: list[str] = []

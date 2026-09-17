@@ -134,8 +134,10 @@ Every future-only task is expressible under some subset of the three assumptions
 contradict each other is encoded too: normalization can merge them into one criterion no count satisfies
 (which ACES refuses to run; aces-relaxations#24), the query records it (`TrajectoryQuery.unsatisfiable`), and
 every row abstains without ACES being run on it. The only encode-time rejections are tasks that are not
-guaranteeably future-only and, under `unmatched="error"`, a predicate the labeler uses (not, say, the trigger)
-outside the vocabulary.
+guaranteeably future-only; a predicate the labeler uses that a sampled future cannot carry (a static
+predicate, or one matching on columns other than the code and the numeric value; unused, such a predicate is
+left out of the labeler, the index having applied any cohort selection it makes); and, under
+`unmatched="error"`, a predicate the labeler uses (not, say, the trigger) outside the vocabulary.
 
 ### Death
 

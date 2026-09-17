@@ -44,6 +44,7 @@ from .labeler import (
     config_to_dict,
     label_replicates,
     normalize_events,
+    used_predicates,
 )
 from .model import MODEL_NAME
 from .schema import INDEX_COLUMNS, PREDICTED_BOOLEAN_PROBABILITY, PREDICTION_TIME, SUBJECT_ID
@@ -235,9 +236,18 @@ class TrajectoryQuery:
         marginal_draws: int = 8,
         unsatisfiable: Sequence[str] = (),
     ) -> TrajectoryQuery:
-        """Builds a query from a labeler configuration object."""
+        """Builds a query from a labeler configuration object.
+
+        Only the predicates the configuration uses are kept (see
+        :func:`~aces_to_meds_eic_ar.labeler.used_predicates`): an unused one cannot change a label, and ACES
+        would still evaluate it on every trajectory, which a static predicate (no trajectory holds static
+        events) or one on other columns cannot survive.
+        """
+        serialized = config_to_dict(labeler)
+        used = used_predicates(labeler)
+        serialized["predicates"] = {name: p for name, p in serialized["predicates"].items() if name in used}
         return cls(
-            config_to_dict(labeler),
+            serialized,
             tuple(label_windows),
             tuple(marginals),
             tuple(terminal_codes),

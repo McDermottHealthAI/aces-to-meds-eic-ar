@@ -232,6 +232,50 @@ def encode(
         (2, 2, 0, 0)
         >>> scores["predicted_boolean_probability"].to_list()
         [None]
+
+        A sampled future carries only codes, values and times, so a predicate the labeler uses is refused when
+        it is static (a subject-level fact) or matches on other columns. Declared but unused, a static
+        predicate only selects the cohort, which the index already did: the labeler leaves it out, and the
+        task decodes.
+
+        >>> from aces.config import DerivedPredicateConfig
+        >>> def death_task(label="death", **extra):
+        ...     predicates = {
+        ...         "admission": PlainPredicateConfig("ICU_ADMISSION"),
+        ...         "death": PlainPredicateConfig("MEDS_DEATH"),
+        ...         **extra,
+        ...     }
+        ...     return TaskExtractorConfig(
+        ...         predicates=predicates,
+        ...         trigger=EventConfig("admission"),
+        ...         windows={
+        ...             "input": WindowConfig("trigger", "start + 1d", True, True, index_timestamp="end"),
+        ...             "target": WindowConfig("input.end", "start + 30d", False, True, label=label),
+        ...         },
+        ...     )
+        >>> male = PlainPredicateConfig("GENDER//M", static=True)
+        >>> male_death = DerivedPredicateConfig("and(death, male)")
+        >>> encode(death_task("male_death", male=male, male_death=male_death), sample_model)
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'male' is static (a subject-level fact): a sampled future holds no static
+        events, so the labeler cannot evaluate it. A static predicate can only select the cohort, which the
+        index does.
+        >>> text = PlainPredicateConfig("MEDS_DEATH", other_cols={"text_value": "x"})
+        >>> encode(death_task("text", text=text), sample_model)
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'text' matches on other columns (['text_value']): a sampled future holds only
+        codes, numeric values and times, so the labeler cannot evaluate it.
+        >>> encoded = encode(death_task(male=male, text=text), sample_model)
+        >>> sorted(encoded.query.labeler["predicates"])
+        ['death', 'index_event']
+        >>> sample = pl.DataFrame({
+        ...     "subject_id": [1, 2], "prediction_time": [pt, pt], "code": ["MEDS_DEATH", "ICU_DISCHARGE"],
+        ...     "time": [pt + timedelta(days=2), pt + timedelta(days=3)],
+        ... })
+        >>> evaluate(encoded.query, FrameOracle([sample]))["predicted_boolean_probability"].to_list()
+        [1.0, 0.0]
     """
     if options is None:
         options = EncodeOptions()

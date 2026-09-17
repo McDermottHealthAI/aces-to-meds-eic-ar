@@ -30,6 +30,7 @@ from aces.config import (
     TaskExtractorConfig,
     WindowConfig,
 )
+from aces.types import ToEventWindowBounds
 from aces_relaxations import extract_at
 
 from .schema import BOOLEAN_VALUE, PREDICTION_TIME, SUBJECT_ID
@@ -95,6 +96,40 @@ def config_from_dict(d: dict[str, Any]) -> TaskExtractorConfig:
     }
     windows = {name: WindowConfig(**w) for name, w in d["windows"].items()}
     return TaskExtractorConfig(predicates=predicates, trigger=EventConfig(d["trigger"]), windows=windows)
+
+
+def used_predicates(task_cfg: TaskExtractorConfig) -> set[str]:
+    """The predicates a configuration uses: trigger, criteria, labels, bounding events, and derived inputs.
+
+    The inputs of every derived predicate among them are included, recursively.
+
+    Examples:
+        >>> sorted(used_predicates(sample_ACES_cfg))
+        ['death', 'discharge_or_death', 'icu_admission', 'icu_discharge']
+        >>> from aces_relaxations import normalize
+        >>> sorted(used_predicates(normalize(sample_ACES_cfg)))
+        ['death', 'discharge_or_death', 'icu_admission', 'icu_discharge', 'index_event']
+    """
+    names = {task_cfg.trigger.predicate}
+    for window in task_cfg.windows.values():
+        names.update(window.has)
+        if window.label:
+            names.add(window.label)
+    for node in task_cfg.window_nodes.values():
+        bound = getattr(node, "endpoint_expr", None)
+        if isinstance(bound, ToEventWindowBounds):
+            names.add(bound.end_event.lstrip("-"))
+    used: set[str] = set()
+    stack = sorted(names)
+    while stack:
+        name = stack.pop()
+        if name in used or name not in task_cfg.predicates:  # e.g. the any-event or record-end columns
+            continue
+        used.add(name)
+        predicate = task_cfg.predicates[name]
+        if isinstance(predicate, DerivedPredicateConfig):
+            stack.extend(predicate.input_predicates)
+    return used
 
 
 def restrict_windows(
