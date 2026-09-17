@@ -111,17 +111,21 @@ The reductions tokenization forces, each recorded in `encoded.notes` and the bun
     inside the constraint. A matched code the vocabulary holds without value bins is read as its bare code,
     the constraint dropped (`VALUE_BINS`), never as out of vocabulary;
 - a predicate matching no emittable code is, by default, decoded as a **marginal**: at decode time each
-    trajectory sample is labeled under `marginal_draws` independent code draws; for each draw, the drawn
-    code's events are taken from an **independent sample of the same row** (another trajectory file), cut at
-    the sample's own first terminal event (death), relabeled with a sentinel code and spliced into the sample
-    being labeled, and the predicate is pointed at that sentinel. Taking the events from another sample is
-    what makes the predicate independent of the sample's own events; cutting them at death is what keeps them
-    observable. Only predicates the windows use (criteria, labels, bounding events) count as marginal; an
-    out-of-vocabulary trigger plays no part after the prediction time. Because trajectory sampling dominates
-    cost, extra code draws are near-free variance reduction (`Var = between/N + within/(N K)`).
-    A partly matched `any` list is its in-vocabulary members together with one such process per member
-    outside the vocabulary, and an out-of-vocabulary code is one process wherever it appears.
-    `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the windows use);
+    trajectory sample is labeled under `marginal_draws` independent code draws, drawn per row; for each draw,
+    the drawn code's events are taken from an **independent sample of the same row** (another trajectory file
+    that covers the row, distinct marginal predicates of one replicate taking distinct such files whenever the
+    row has enough), kept up to and including the time of the sample's own first terminal event (death),
+    relabeled with a sentinel code and spliced into the sample being labeled, and the predicate is pointed at
+    that sentinel. A row that no other file covers takes the sample's own events instead (which ties the
+    predicate to the drawn code), and the decode warns once with the count. Taking the events from another
+    sample is what makes the predicate independent of the sample's own events; cutting them at death is what
+    keeps them observable. Only predicates the windows use (criteria, labels, bounding events) count as
+    marginal; an out-of-vocabulary trigger plays no part after the prediction time. Because trajectory
+    sampling dominates cost, extra code draws are near-free variance reduction
+    (`Var = between/N + within/(N K)`). A partly matched `any` list is its in-vocabulary members together with
+    one such process per member outside the vocabulary, and an out-of-vocabulary code is one process wherever
+    it appears. `unmatched: keep` retains the never-occurs reading, and `error` refuses (only a predicate the
+    windows use);
 - an *advisory generation horizon* is derived from the normalized task (temporal extents summed;
     event-bounded hops budgeted; record-end windows unbounded).
 

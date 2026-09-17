@@ -10,8 +10,8 @@ where ``label`` is ACES's reading of the (normalized) task on the trajectory and
 window resolves and every criterion holds (see :mod:`~aces_to_meds_eic_ar.labeler`). A predicate the model
 cannot emit is decoded as a *marginal*: an independent process distributed as a uniformly drawn vocabulary
 code, realized by splicing the drawn code's events from an independent sample of the same row into the
-trajectory (cut at the trajectory's own death) under a sentinel code the predicate is pointed at, and
-averaging over ``marginal_draws`` such draws per sample:
+trajectory (up to the trajectory's own death, events at its very time included) under a sentinel code the
+predicate is pointed at, and averaging over ``marginal_draws`` such draws per sample, the code drawn per row:
 
     P = E_{c_x ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c_x])} | scored(tau (+) x:=tau'[c_x]) ]
 
@@ -496,15 +496,12 @@ def evaluate(query: TrajectoryQuery, oracle: Oracle, options: DecodeOptions | No
     draws = options.marginal_draws if options.marginal_draws is not None else query.marginal_draws
     k_draws = max(int(draws), 1) if marginals else 1
     stride = n * k_draws
-    if marginals and n < 2:
-        warnings.warn(
-            "A single sample offers no independent sample to take a marginal predicate's events from; "
-            "falling back to the sample's own events, which ties the predicate to the drawn code.",
-            stacklevel=2,
-        )
     rng = np.random.default_rng(options.seed)
-    terminal = list(query.terminal_codes)
     config, label_windows = query.config, query.label_windows
+    pairs_by_sample = [_pairs(frame).join(index, on=INDEX_COLUMNS, how="inner") for frame in frames]
+    splicer = None
+    if marginals:
+        splicer = _Splicer.of(marginals, k_draws, query.terminal_codes, frames, pairs_by_sample)
 
     labeled: list[pl.DataFrame] = []
     counts: list[pl.DataFrame] = []
@@ -520,38 +517,30 @@ def evaluate(query: TrajectoryQuery, oracle: Oracle, options: DecodeOptions | No
         labeled.append(label_replicates(config, label_windows, events, pl.concat(pending_anchors)))
         pending_events, pending_anchors, pending_rows = [], [], 0
 
-    for i, frame in enumerate(frames):
-        pairs = _pairs(frame).join(index, on=INDEX_COLUMNS, how="inner")
+    for i, (frame, pairs) in enumerate(zip(frames, pairs_by_sample, strict=True)):
         if pairs.is_empty():
             continue
         counts.append(pairs.select(pl.col(_ROW), pl.lit(k_draws, dtype=pl.UInt32).alias(N_TRAJECTORIES)))
         own = frame.join(pairs, on=INDEX_COLUMNS, how="inner")
-        ends = None
-        if terminal:
-            ends = (
-                own.filter(pl.col(CODE).is_in(terminal)).group_by(_ROW).agg(pl.col(TIME).min().alias("__end"))
-            )
+        stand_ins = splicer.splice(i, own, rng) if splicer is not None else {}
         for k in range(k_draws):
             pseudo = (pl.col(_ROW).cast(pl.Int64) * stride + (i * k_draws + k)).alias(SUBJECT_ID)
             parts = [own.select(pseudo, TIME, CODE, NUMERIC_VALUE)]
-            for m, marginal in enumerate(marginals):
-                code = marginal.codes[int(rng.integers(len(marginal.codes)))]
-                # the donor cycles through the OTHER samples: never the sample being labeled
-                donor = frames[(i + 1 + (k + m) % (n - 1)) % n] if n > 1 else frame
-                spliced = donor.filter(pl.col(CODE) == code).join(pairs, on=INDEX_COLUMNS, how="inner")
-                if ends is not None:
-                    spliced = spliced.join(ends, on=_ROW, how="left").filter(
-                        pl.col("__end").is_null() | (pl.col(TIME) < pl.col("__end"))
-                    )
-                parts.append(
-                    spliced.select(pseudo, TIME, pl.lit(marginal.sentinel).alias(CODE), NUMERIC_VALUE)
-                )
+            if k in stand_ins:
+                parts.append(stand_ins[k].select(pseudo, TIME, CODE, NUMERIC_VALUE))
             pending_events.extend(parts)
             pending_anchors.append(pairs.select(pseudo, PREDICTION_TIME))
             pending_rows += sum(len(p) for p in parts)
             if pending_rows >= options.chunk_events:
                 flush()
     flush()
+    if splicer is not None and splicer.n_alone:
+        warnings.warn(
+            f"{splicer.n_alone} of {splicer.n_pairs} (row, sample) pairs have no other sample of their row "
+            "to take a marginal predicate's events from; their stand-ins were taken from the sample's own "
+            "events, which ties the predicate to the drawn code.",
+            stacklevel=2,
+        )
 
     empty_labels = pl.DataFrame(
         schema={SUBJECT_ID: pl.Int64, DETERMINABLE: pl.Boolean, SCORED: pl.Boolean, LABEL: pl.Boolean}
@@ -580,6 +569,131 @@ def evaluate(query: TrajectoryQuery, oracle: Oracle, options: DecodeOptions | No
         )
         .select(*INDEX_COLUMNS, *COUNT_COLUMNS, PREDICTED_BOOLEAN_PROBABILITY)
     )
+
+
+_SAMPLE = "__sample"
+_RANK = "__rank"
+_COUNT = "__count"
+_DONOR = "__donor"
+_DONOR_RANK = "__donor_rank"
+_DRAW = "__draw"
+_DRAWN = "__drawn"
+_SENTINEL = "__sentinel"
+_END = "__end"
+
+
+@dataclass
+class _Splicer:
+    """Realizes the marginal predicates of every replicate of one sample (see :func:`evaluate`).
+
+    For a row covered by ``c`` samples, ranked in sample order, the replicate of the sample at rank ``r``
+    under draw ``k`` takes marginal ``m``'s stand-in events from the sample at rank
+    ``(r + 1 + (k + m) mod (c - 1)) mod c``: always another sample of the same row, the draws cycling through
+    them, and distinct marginals taking distinct samples whenever the row has at least as many other samples
+    as there are marginals. Each marginal's code is drawn uniformly per (row, sample, draw). A row covered by
+    one sample only takes its own events (counted in ``n_alone``). The events are cut after the recipient's
+    first terminal event; events at that very time are kept, as they are on the recipient itself.
+
+    Attributes:
+        marginals: The marginal draws.
+        k_draws: Code draws per sample.
+        terminal_codes: The codes at which a trajectory ends.
+        coverage: One row per (index row, covering sample): ``__row``, ``__sample``, the sample's rank among
+            the row's samples, and their count.
+        donor_events: Every sample's events of the marginals' codes, keyed by ``__row`` and ``__sample``.
+        n_pairs: The (row, sample) pairs spliced so far.
+        n_alone: Those of them whose row no other sample covers.
+    """
+
+    marginals: tuple[MarginalDraw, ...]
+    k_draws: int
+    terminal_codes: tuple[str, ...]
+    coverage: pl.DataFrame
+    donor_events: pl.DataFrame
+    n_pairs: int = 0
+    n_alone: int = 0
+
+    @classmethod
+    def of(
+        cls,
+        marginals: Sequence[MarginalDraw],
+        k_draws: int,
+        terminal_codes: Sequence[str],
+        frames: Sequence[pl.DataFrame],
+        pairs_by_sample: Sequence[pl.DataFrame],
+    ) -> _Splicer:
+        """Indexes which samples cover which rows, and the events the stand-ins can be drawn from."""
+        samples = [
+            pairs.select(_ROW, pl.lit(i, dtype=pl.UInt32).alias(_SAMPLE))
+            for i, pairs in enumerate(pairs_by_sample)
+        ]
+        coverage = (
+            pl.concat(samples)
+            .sort(_ROW, _SAMPLE)
+            .with_columns(
+                pl.int_range(pl.len(), dtype=pl.UInt32).over(_ROW).alias(_RANK),
+                pl.len().over(_ROW).cast(pl.UInt32).alias(_COUNT),
+            )
+        )
+        codes = sorted(set().union(*(m.codes for m in marginals)))
+        donor_events = pl.concat(
+            [
+                frame.filter(pl.col(CODE).is_in(codes))
+                .join(pairs, on=INDEX_COLUMNS, how="inner")
+                .select(_ROW, pl.lit(i, dtype=pl.UInt32).alias(_SAMPLE), TIME, CODE, NUMERIC_VALUE)
+                for i, (frame, pairs) in enumerate(zip(frames, pairs_by_sample, strict=True))
+            ]
+        )
+        return cls(tuple(marginals), k_draws, tuple(terminal_codes), coverage, donor_events)
+
+    def splice(self, sample: int, own: pl.DataFrame, rng: np.random.Generator) -> dict[int, pl.DataFrame]:
+        """The stand-in events of every replicate of ``sample``, by draw: ``__row``, time, sentinel, value.
+
+        Args:
+            sample: The recipient sample's position.
+            own: The recipient sample's events, with ``__row``.
+            rng: The code draws' generator.
+        """
+        recipients = self.coverage.filter(pl.col(_SAMPLE) == sample).select(_ROW, _RANK, _COUNT).sort(_ROW)
+        self.n_pairs += len(recipients)
+        self.n_alone += int((recipients[_COUNT] == 1).sum())
+        rank, count = pl.col(_RANK).cast(pl.Int64), pl.col(_COUNT).cast(pl.Int64)
+        others = pl.max_horizontal(count - 1, pl.lit(1, dtype=pl.Int64))
+        assignments = []
+        for k in range(self.k_draws):
+            for m, marginal in enumerate(self.marginals):
+                donor_rank = (
+                    pl.when(count > 1).then((rank + 1 + pl.lit(k + m) % others) % count).otherwise(rank)
+                )
+                drawn = rng.integers(len(marginal.codes), size=len(recipients))
+                assignments.append(
+                    recipients.select(
+                        _ROW,
+                        donor_rank.cast(pl.UInt32).alias(_DONOR_RANK),
+                        pl.Series(values=marginal.codes, dtype=pl.String).gather(drawn).alias(_DRAWN),
+                        pl.lit(k, dtype=pl.Int64).alias(_DRAW),
+                        pl.lit(marginal.sentinel).alias(_SENTINEL),
+                    )
+                )
+        donors = self.coverage.select(_ROW, pl.col(_RANK).alias(_DONOR_RANK), pl.col(_SAMPLE).alias(_DONOR))
+        spliced = (
+            pl.concat(assignments)
+            .join(donors, on=[_ROW, _DONOR_RANK], how="inner")
+            .join(
+                self.donor_events, left_on=[_ROW, _DONOR, _DRAWN], right_on=[_ROW, _SAMPLE, CODE], how="inner"
+            )
+        )
+        if self.terminal_codes:
+            ends = (
+                own.filter(pl.col(CODE).is_in(self.terminal_codes))
+                .group_by(_ROW)
+                .agg(pl.col(TIME).min().alias(_END))
+            )
+            spliced = spliced.join(ends, on=_ROW, how="left").filter(
+                pl.col(_END).is_null() | (pl.col(TIME) <= pl.col(_END))
+            )
+        spliced = spliced.select(_ROW, _DRAW, TIME, pl.col(_SENTINEL).alias(CODE), NUMERIC_VALUE)
+        return {key[0]: part for key, part in spliced.partition_by(_DRAW, as_dict=True).items()}
 
 
 _EVENT_SCHEMA = {

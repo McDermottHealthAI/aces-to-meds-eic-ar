@@ -110,10 +110,12 @@ A predicate the model cannot emit (no code, value bin, or bare code of the vocab
 appears on a trajectory. Under `unmatched="keep"` it is read as never occurring: it keeps its code and its
 value constraint, so it matches no emitted event. Under `unmatched="marginal"` (the default) it is read as
 **an independent process distributed as a uniformly drawn vocabulary code**, realized at decode time: for each
-sample and each of `marginal_draws` draws, a code is drawn uniformly from the vocabulary, that code's events
-are taken from an *independent sample of the same row* (another trajectory file), cut at the recipient
-trajectory's first terminal event (death), relabeled with a sentinel code, spliced into the sample, and the
-predicate is pointed at the sentinel:
+row, each of its samples, and each of `marginal_draws` draws, a code is drawn uniformly from the vocabulary
+(independently per row), that code's events are taken from an *independent sample of the same row* (another
+trajectory file that covers the row; distinct marginal predicates of one replicate take distinct such samples
+whenever the row has enough), kept up to and including the time of the recipient trajectory's first terminal
+event (death), relabeled with a sentinel code, spliced into the sample, and the predicate is pointed at the
+sentinel:
 
 ```text
 P = E_{c ~ Uniform(V)} E[ 1{label(tau (+) x:=tau'[c])} | scored(tau (+) x:=tau'[c]) ]
