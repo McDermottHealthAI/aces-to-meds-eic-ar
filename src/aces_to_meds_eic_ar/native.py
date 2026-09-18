@@ -139,7 +139,8 @@ class Analysis:
         horizon_days: The advisory generation horizon (``None`` when a window reaches the record's end).
         needed_days: The exact temporal reach of the task (``inf`` with an event bound, ``None`` at the
             record's end).
-        unsatisfiable: The normalized labeler's criteria no count satisfies: no trajectory can be scored.
+        unsatisfiable: The normalized labeler's criteria no trajectory can meet (they contradict each other,
+            or require a predicate that can never occur): no trajectory can be scored.
     """
 
     normalized: NormalizedTaskConfig
@@ -607,7 +608,9 @@ def analyze(
         A partly matched ``any`` list keeps its in-vocabulary members, and each member outside the vocabulary
         becomes a marginal of its own, with its own sentinel code in the list (under ``unmatched="keep"`` the
         list is its in-vocabulary members alone). An out-of-vocabulary code is one process wherever it
-        appears: here the criterion on ``x`` reads the list's ``X``.
+        appears: here the criterion on ``x`` reads the list's ``X`` -- a stand-in process under
+        ``"marginal"``, and under ``"keep"`` a predicate nothing emitted matches, which leaves the criterion
+        requiring it unsatisfiable.
 
         >>> a_x_or_y, x = PlainPredicateConfig({"any": ["A", "X", "Y"]}), PlainPredicateConfig("X")
         >>> target = WindowConfig("input.end", "start + 30d", False, True, {"x": "(1, None)"}, label="label")
@@ -643,6 +646,8 @@ def analyze(
             dropped: on generated trajectories they can never occur
           - vocabulary: predicate 'x' matches no emittable code; on generated trajectories it can never occur
             (labels behave as if the event never happens)
+          - unsatisfiable criteria: target_criteria: x (1, None), which never occurs; no trajectory can be
+            scored, so every row abstains
 
         Every predicate standing for one out-of-vocabulary code reads one stand-in process, whatever value
         constraint it carries. A stand-in's events are a drawn vocabulary code's, so their numeric values say
@@ -752,6 +757,9 @@ def analyze(
     refused_members: dict[str, list[str]] = {}
     by_code: dict[str, MarginalDraw] = {}
     pointers: dict[str, str | list[str]] = {}
+    # the predicates no emitted event can match, by either reading that gets there: a criterion requiring
+    # one of them is met by no trajectory
+    never: set[str] = set()
     for name in referenced:
         original = task_cfg.plain_predicates.get(name)
         if original is None or vocabulary is None:
@@ -800,6 +808,7 @@ def analyze(
         if missed_bins.get(name) and not missing:
             # its code is in the vocabulary and only its value constraint matches nothing there: it is read
             # as never occurring under every policy, and no stand-in process stands for it
+            never.add(name)
             notes.append(
                 f"vocabulary: predicate '{name}' matches no emittable code under its value constraint, but "
                 "the vocabulary holds the code it names: it is read as never occurring (labels behave as if "
@@ -818,6 +827,7 @@ def analyze(
             if resolved:
                 notes.append(f"{outside}; they are dropped: on generated trajectories they can never occur")
             else:
+                never.add(name)
                 notes.append(
                     f"vocabulary: predicate '{name}' matches no emittable code; on generated trajectories it "
                     "can never occur (labels behave as if the event never happens)"
@@ -883,11 +893,11 @@ def analyze(
         raise ValueError(f"Predicate '{name}' has members outside the vocabulary: {missing}.")
     for name, code in pointers.items():
         normalized.plain_predicates[name].code = code if isinstance(code, str) else {"any": code}
-    unsatisfiable = unsatisfiable_criteria(normalized)
+    unsatisfiable = unsatisfiable_criteria(normalized, never)
     if unsatisfiable:
         notes.append(
-            "unsatisfiable criteria (the task's criteria contradict each other): "
-            f"{'; '.join(unsatisfiable)}; no trajectory can be scored, so every row abstains"
+            f"unsatisfiable criteria: {'; '.join(unsatisfiable)}; no trajectory can be scored, so every row "
+            "abstains"
         )
 
     horizon = generation_horizon_days(normalized, options.event_bound_budget_days)

@@ -216,10 +216,11 @@ P = n_positive / n_valid
 - `n_valid`: those that were determinable and satisfied every criterion (the scored ones);
 - `n_positive`: the scored ones labeled positive;
 - a row none of whose replicates could be scored **abstains** — null probability and predicted value, the
-    counts saying why. Every row abstains for a task whose criteria contradict each other (the query lists
-    them under `unsatisfiable`), whether one criterion is inverted or two of a window count the same events
+    counts saying why. Every row abstains for a task holding a criterion no trajectory can meet (the query
+    lists them under `unsatisfiable`): one that is inverted, two of a window that count the same events
     under different names — which is what the vocabulary makes of two predicates on one out-of-vocabulary
-    code.
+    code — or one requiring a predicate the vocabulary leaves unable to occur (a value constraint meeting no
+    bin of its code, an out-of-vocabulary predicate under `unmatched="keep"`).
 
 `decode_bundle` returns the index with the four counts and `predicted_boolean_probability` /
 `predicted_boolean_value` appended; `decode` returns the probabilities as an array aligned with the oracle's
@@ -265,7 +266,8 @@ every option.
     contradict each other once they are one process, which the encoding names instead of abstaining silently.
 - `tests/test_value_bins.py` pins, on hand-built samples, the same question for a code the vocabulary holds
     only as value bins: the predicates on it stay one process (a `LAB` below 3 is a `LAB`), a predicate on it
-    is natively expressible, and it is no member missing from an `any` list.
+    is natively expressible, it is no member missing from an `any` list, and a criterion requiring a value
+    constraint no bin of it meets is named unsatisfiable rather than left to abstain unexplained.
 - `tests/test_vocabulary_property.py` checks value-bin resolution against ACES's own value-constraint
     expression on random bin tilings and constraints (inclusive and exclusive bounds, bracket conventions),
     and that an unconstrained predicate resolves onto every bin of every code it matches.

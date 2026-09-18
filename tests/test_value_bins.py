@@ -13,7 +13,13 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
+from aces.config import (
+    DerivedPredicateConfig,
+    EventConfig,
+    PlainPredicateConfig,
+    TaskExtractorConfig,
+    WindowConfig,
+)
 
 from aces_to_meds_eic_ar import (
     Assumption,
@@ -259,3 +265,59 @@ def test_an_any_list_mixing_a_missed_bin_and_a_missing_code_keeps_them_apart():
     assert [m.name for m in encoded.query.marginals] == ["high_lab[XLAB]"]
     assert encoded.query.config.plain_predicates["high_lab"].code == {"any": ["_MARGINAL_high_lab//XLAB"]}
     assert encoded.assumptions == {Assumption.MARGINAL_MIXTURE, Assumption.VALUE_BINS}
+
+
+def test_a_criterion_requiring_a_never_occurring_predicate_is_reported_as_unsatisfiable():
+    """A window that must hold a ``LAB`` above 5 must hold what the model cannot emit: nothing is scored.
+
+    ``LAB > 5`` meets no bin of ``LAB`` the vocabulary holds, so it is read as never occurring -- and a
+    criterion requiring at least one of it is met by no count any trajectory can produce. The decoded answer
+    (every row abstains, ``n_valid = 0``) is the honest one, but it must be a named consequence of the
+    reading rather than a silent null: the encoding's note says so and the query lists the criterion under
+    ``unsatisfiable``, as it does for criteria that contradict each other.
+
+    A criterion the count zero meets -- no such ``LAB``, or at most one -- is satisfied by every trajectory,
+    and nothing is reported for it.
+    """
+    encoded = encode(lab_task("lab", {"high_lab": "(1, None)"}), MODEL, EncodeOptions(n_samples=4))
+    assert encoded.query.unsatisfiable == ("target_criteria: high_lab (1, None), which never occurs",)
+    assert encoded.notes[-1] == (
+        "unsatisfiable criteria: target_criteria: high_lab (1, None), which never occurs; no trajectory can "
+        "be scored, so every row abstains"
+    )
+    row = score(encoded, one_event_samples()).row(0, named=True)
+    assert (row["n_determinable"], row["n_valid"], row["predicted_boolean_probability"]) == (4, 0, None)
+
+    for satisfiable in ("(None, 0)", "(None, 1)"):
+        kept = encode(lab_task("lab", {"high_lab": satisfiable}), MODEL, EncodeOptions(n_samples=4))
+        assert kept.query.unsatisfiable == ()
+        assert not any(note.startswith("unsatisfiable criteria") for note in kept.notes)
+
+
+@pytest.mark.parametrize(
+    ("expr", "unsatisfiable"),
+    [
+        pytest.param(
+            "and(lab, high_lab)",
+            ("target_criteria: derived (1, None), which never occurs",),
+            id="a conjunction one part of which never occurs",
+        ),
+        pytest.param("or(lab, high_lab)", (), id="a disjunction another part of which can occur"),
+    ],
+)
+def test_a_criterion_requiring_a_derived_predicate_that_never_occurs_is_reported(expr, unsatisfiable):
+    """A never-occurring predicate carries through a derived one: a conjunction cannot occur without it.
+
+    A disjunction can, as long as one of its parts can: "a ``LAB``, or a ``LAB`` above 5" is a ``LAB``.
+    """
+    task = TaskExtractorConfig(
+        predicates={**lab_task("lab").predicates, "derived": DerivedPredicateConfig(expr)},
+        trigger=EventConfig("trigger_event"),
+        windows={
+            "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
+            "target": WindowConfig(
+                "input.end", "start + 30d", False, True, {"derived": "(1, None)"}, label="lab"
+            ),
+        },
+    )
+    assert encode(task, MODEL).query.unsatisfiable == unsatisfiable

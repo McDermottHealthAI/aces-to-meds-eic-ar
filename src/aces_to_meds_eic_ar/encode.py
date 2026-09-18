@@ -204,9 +204,11 @@ def encode(
             ...
         ValueError: The task configuration is not guaranteeably future-only:...
 
-        A task whose criteria contradict each other is encoded, but no trajectory can satisfy them: the
-        normalized labeler merges the two criteria into one no count meets (ACES itself would refuse to run
-        it), the query records that, and every row abstains while its label window still resolves:
+        A task whose criteria no trajectory can meet is encoded, but nothing is scored under them: here the
+        normalized labeler merges two contradictory criteria into one no count meets (ACES itself would
+        refuse to run it), the query records that, and every row abstains while its label window still
+        resolves. A criterion requiring a predicate the vocabulary leaves unable to occur is recorded the
+        same way (:func:`~aces_to_meds_eic_ar.labeler.unsatisfiable_criteria`):
 
         >>> contradictory = TaskExtractorConfig(
         ...     predicates={"a": PlainPredicateConfig("A"), "b": PlainPredicateConfig("B")},
@@ -221,8 +223,7 @@ def encode(
         >>> encoded.query.unsatisfiable
         ('w0__w1: b (1, 0)',)
         >>> print(encoded.notes[-1])
-        unsatisfiable criteria (the task's criteria contradict each other): w0__w1: b (1, 0); no trajectory
-        can be scored, so every row abstains
+        unsatisfiable criteria: w0__w1: b (1, 0); no trajectory can be scored, so every row abstains
         >>> TrajectoryQuery.from_dict(json.loads(json.dumps(encoded.query.to_dict()))) == encoded.query
         True
         >>> from aces_to_meds_eic_ar.expression import evaluate

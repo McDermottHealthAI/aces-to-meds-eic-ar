@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 from aces.config import (
@@ -33,8 +33,14 @@ from aces.config import (
 )
 from aces.types import ToEventWindowBounds
 from aces_relaxations import extract_at
+from aces_relaxations.predicates import predicate_expr
 
 from .schema import BOOLEAN_VALUE, PREDICTION_TIME, SUBJECT_ID
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from aces_relaxations.predicates import PredicateExpr
 
 TIME = "time"
 CODE = "code"
@@ -175,19 +181,69 @@ def counted_events(
     )
 
 
-def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
-    """The criteria of a configuration that no count satisfies, one at a time and two at a time.
+def _never_occurring(task_cfg: TaskExtractorConfig, plain: Collection[str]) -> set[str]:
+    """Every predicate of a configuration that can never occur, given the plain predicates that cannot.
 
-    A criterion is unsatisfiable on its own when its lower bound is above its upper bound. Two criteria of one
-    window are unsatisfiable together when their predicates count the very same events
-    (:func:`counted_events`: one code specification under one value constraint) and one's lower bound is above
-    the other's upper bound, since both count the same number.
+    A conjunction never occurs when one of its conjuncts cannot, and a disjunction when none of its disjuncts
+    can -- the reading :func:`~aces_relaxations.predicates.predicate_expr` expands a derived predicate into.
+
+    Examples:
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={
+        ...         "a": PlainPredicateConfig("A"),
+        ...         "b": PlainPredicateConfig("B"),
+        ...         "ab": DerivedPredicateConfig("and(a, b)"),
+        ...         "a_or_b": DerivedPredicateConfig("or(a, b)"),
+        ...     },
+        ...     trigger=EventConfig("a"),
+        ...     windows={"w": WindowConfig("trigger", "start + 1d", True, True, {"a_or_b": "(1, None)"})},
+        ... )
+        >>> sorted(_never_occurring(cfg, ["b"])), sorted(_never_occurring(cfg, ["a", "b"]))
+        (['ab', 'b'], ['a', 'a_or_b', 'ab', 'b'])
+        >>> _never_occurring(cfg, [])
+        set()
+    """
+    if not plain:
+        return set()
+    names = set(plain)
+
+    def never(expr: PredicateExpr) -> bool:
+        if expr.op == "leaf":
+            return expr.name in names
+        checks = [never(child) for child in expr.children]
+        return any(checks) if expr.op == "and" else all(checks)
+
+    return {name for name in task_cfg.predicates if never(predicate_expr(task_cfg, name))}
+
+
+def unsatisfiable_criteria(
+    task_cfg: TaskExtractorConfig, never_occurring: Collection[str] = ()
+) -> tuple[str, ...]:
+    """The criteria of a configuration no trajectory can meet, one at a time and two at a time.
+
+    A criterion is unsatisfiable on its own when its lower bound is above its upper bound, or when it
+    requires at least one occurrence of a predicate that can never occur (``never_occurring``, which the
+    caller names: whether a predicate can occur at all is the model's vocabulary speaking, not the
+    configuration's). Two criteria of one window are unsatisfiable together when their predicates count the
+    very same events (:func:`counted_events`: one code specification under one value constraint) and one's
+    lower bound is above the other's upper bound, since both count the same number.
 
     ACES refuses to run a configuration holding the first rather than extracting nothing, and normalization
-    produces one by merging two contradictory criteria on *one* predicate over the same window. It cannot
-    merge criteria on two different predicates, so the second arises where the model's vocabulary makes two
+    produces one by merging two contradictory criteria on *one* predicate over the same window; it cannot
+    merge criteria on two different predicates, so the third arises where the model's vocabulary makes two
     predicates one: two predicates on one out-of-vocabulary code read one stand-in process, and predicates on
-    one code's value bins resolve onto the same bin codes, their own constraints gone.
+    one code's value bins resolve onto the same bin codes, their own constraints gone. The second is that
+    vocabulary speaking about one predicate rather than two: a value constraint meeting no bin of the code it
+    names, and an out-of-vocabulary predicate under ``unmatched="keep"``, match no event the model can emit.
+
+    Args:
+        task_cfg: The configuration to read (the normalized one, at the point the vocabulary has been
+            applied to it).
+        never_occurring: The plain predicates no emitted event can match. A derived predicate never occurs
+            when some conjunct of it does not, or when no disjunct of it does.
+
+    Returns:
+        One description per unsatisfiable criterion, in window order.
 
     Examples:
         >>> from aces_relaxations import normalize
@@ -228,7 +284,25 @@ def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
         >>> high_low = {"b": PlainPredicateConfig("B", value_min=5), "b2": PlainPredicateConfig("B")}
         >>> unsatisfiable_criteria(cfg({"b": "(1, None)", "b2": "(None, 0)"}, **high_low))
         ()
+
+        A criterion requiring a predicate that never occurs is unsatisfiable however few occurrences it asks
+        for; one the count zero meets is satisfied by every trajectory. A derived predicate never occurs when
+        a conjunct of it does not, and a disjunction occurs as long as one disjunct can:
+
+        >>> and_ = {"b": PlainPredicateConfig("B"), "ab": DerivedPredicateConfig("and(a, b)")}
+        >>> or_ = {"b": PlainPredicateConfig("B"), "ab": DerivedPredicateConfig("or(a, b)")}
+        >>> for bound in ("(1, None)", "(2, None)", "(None, 0)", "(0, None)"):
+        ...     print(bound, unsatisfiable_criteria(cfg({"b": bound}, **and_), never_occurring=["b"]))
+        (1, None) ('w0: b (1, None), which never occurs',)
+        (2, None) ('w0: b (2, None), which never occurs',)
+        (None, 0) ()
+        (0, None) ()
+        >>> unsatisfiable_criteria(cfg({"ab": "(1, None)"}, **and_), never_occurring=["b"])
+        ('w0: ab (1, None), which never occurs',)
+        >>> unsatisfiable_criteria(cfg({"ab": "(1, None)"}, **or_), never_occurring=["b"])
+        ()
     """
+    never = _never_occurring(task_cfg, never_occurring)
     out: list[str] = []
     for window, config in task_cfg.windows.items():
         inverted = {
@@ -237,6 +311,11 @@ def unsatisfiable_criteria(task_cfg: TaskExtractorConfig) -> tuple[str, ...]:
             if lo is not None and hi is not None and hi < lo
         }
         out.extend(f"{window}: {p} ({lo}, {hi})" for p, (lo, hi) in config.has.items() if p in inverted)
+        out.extend(
+            f"{window}: {p} ({lo}, {hi}), which never occurs"
+            for p, (lo, hi) in config.has.items()
+            if p in never and p not in inverted and lo is not None and lo > 0
+        )
         same: dict[tuple[Any, ...], list[str]] = {}
         for predicate in config.has:
             key = counted_events(task_cfg.predicates.get(predicate))

@@ -313,24 +313,49 @@ def test_criteria_that_contradict_each_other_through_one_stand_in_are_reported()
     consequence of the reading rather than a silent zero. Normalization merges two criteria on *one*
     predicate, but these are two predicates, so nothing merges them.
 
-    Under ``unmatched="keep"`` the predicates keep their disjoint constraints, count different events, and
-    contradict nothing: a window can hold a ``LAB`` above 5 and no ``LAB`` below 3.
+    Under ``unmatched="keep"`` the predicates keep their disjoint constraints and count different events, so
+    neither merging nor grouping pairs them -- but there each is a predicate no emitted event can match, and
+    a criterion requiring one of them is unsatisfiable on its own (see the test below).
     """
     task = lab_task("lab", {"high_lab": "(1, None)", "low_lab": "(None, 0)"})
     model = ModelSpec(Path("model"), {"vocabulary": ["A"]})
     encoded = encode(task, model, EncodeOptions(n_samples=2, marginal_draws=2))
     assert encoded.query.unsatisfiable == ("target_criteria: high_lab, low_lab on _MARGINAL_high_lab (1, 0)",)
     assert encoded.notes[-1].startswith(
-        "unsatisfiable criteria (the task's criteria contradict each other): target_criteria: high_lab, "
-        "low_lab on _MARGINAL_high_lab (1, 0); no trajectory can be scored"
+        "unsatisfiable criteria: target_criteria: high_lab, low_lab on _MARGINAL_high_lab (1, 0); no "
+        "trajectory can be scored"
     )
     oracle = FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A"))])
     scores = score(encoded, oracle)
     assert scores.select("n_valid", "n_positive").row(0) == (0, 0)
     assert probabilities(scores) == {1: None}
 
-    kept = encode(task, model, EncodeOptions(unmatched="keep"))
-    assert kept.query.unsatisfiable == ()
+
+def test_a_criterion_requiring_a_predicate_kept_out_of_vocabulary_is_reported():
+    """Under ``unmatched="keep"`` an out-of-vocabulary predicate never occurs, so requiring one is hopeless.
+
+    The predicate keeps the code the model cannot emit, so no trajectory holds a ``LAB`` above 5 and the
+    criterion "at least one" is met by no count -- the same dead end as a pair of contradictory criteria, and
+    reported the same way, instead of every row silently abstaining. Requiring *no* such ``LAB`` is satisfied
+    by every trajectory, and under ``unmatched="marginal"`` the predicate reads a stand-in process that can
+    occur: neither is reported.
+    """
+    task = lab_task("lab", {"high_lab": "(1, None)"})
+    model = ModelSpec(Path("model"), {"vocabulary": ["A"]})
+    kept = encode(task, model, EncodeOptions(unmatched="keep", n_samples=2))
+    assert kept.assumptions == {Assumption.NEVER_OCCURS}
+    assert kept.query.unsatisfiable == ("target_criteria: high_lab (1, None), which never occurs",)
+    assert kept.notes[-1] == (
+        "unsatisfiable criteria: target_criteria: high_lab (1, None), which never occurs; no trajectory can "
+        "be scored, so every row abstains"
+    )
+    scores = score(kept, FrameOracle([sample((1, 2.0, "A")), sample((1, 3.0, "A"))]))
+    assert scores.select("n_determinable", "n_valid").row(0) == (2, 0)
+    assert probabilities(scores) == {1: None}
+
+    forbidden = encode(lab_task("lab", {"high_lab": "(None, 0)"}), model, EncodeOptions(unmatched="keep"))
+    assert forbidden.query.unsatisfiable == ()
+    assert encode(task, model, EncodeOptions(marginal_draws=2)).query.unsatisfiable == ()
 
 
 def test_one_out_of_vocabulary_code_under_one_value_constraint_is_one_process():

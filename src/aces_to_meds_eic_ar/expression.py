@@ -140,7 +140,7 @@ class TrajectoryQuery:
         horizon_days: The advisory generation horizon (``None`` = unbounded / to the record's end).
         n_samples: How many futures to sample per index row (advisory to the runner).
         marginal_draws: Code draws per sample for the marginals.
-        unsatisfiable: The labeler's criteria no count satisfies (see
+        unsatisfiable: The labeler's criteria no trajectory can meet (see
             :func:`~aces_to_meds_eic_ar.labeler.unsatisfiable_criteria`): when there are any, no trajectory is
             scored and every row abstains.
 
