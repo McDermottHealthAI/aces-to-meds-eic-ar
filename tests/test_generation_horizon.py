@@ -3,12 +3,15 @@
 The tasks wait a few days for an event a criterion guarantees, label a fixed-duration window after that, and
 look back from the end of one of those windows to a prior event the wait guarantees (``end <- P``, with every
 inclusivity), sometimes with a fixed-duration window on from the event found, and with criteria. Every forward
-hop is temporal, so the reach (``needed_days``) is the longest path of fixed durations, which the strategy
-tracks: it must be reported as such (not as an unbounded event hop), and a runner generating exactly that far
-needs no horizon assumption.
+hop is temporal, so the reach (``needed_days``) is the longest path of fixed durations -- over the windows the
+*normalized* task keeps: normalization drops a window whose criterion another window's criterion implies, and
+a window the labeler does not hold cannot make a label look anywhere. The strategy tracks each window's path
+and the normalized form says which of them survived, so the expectation is the longest surviving path; it must
+be reported as such (not as an unbounded event hop), and a runner generating exactly that far needs no horizon
+assumption while one generating any less does.
 
 And the reach must be sound: labeling random futures cut at the reach gives every replicate the verdict
-(determinable, scored, label) the whole future gives it.
+(determinable, scored, label) the whole future gives it, while cutting short of it can change one.
 """
 
 import os
@@ -24,10 +27,10 @@ from aces.config import (
     TaskExtractorConfig,
     WindowConfig,
 )
-from hypothesis import HealthCheck, assume, event, given, settings
+from hypothesis import HealthCheck, assume, event, example, given, settings
 from hypothesis import strategies as st
 
-from aces_to_meds_eic_ar import ModelSpec, analyze, required_assumptions
+from aces_to_meds_eic_ar import Analysis, Assumption, ModelSpec, analyze, required_assumptions
 from aces_to_meds_eic_ar.labeler import label_replicates
 
 CODES = ["A", "B", "C"]
@@ -47,6 +50,15 @@ SETTINGS = settings(
 MODEL = ModelSpec(Path("model"), {"vocabulary": CODES})
 
 
+def predicates() -> dict[str, PlainPredicateConfig | DerivedPredicateConfig]:
+    """The tasks' predicates: the three codes, their disjunction, and the trigger."""
+    return {
+        **{code: PlainPredicateConfig(code) for code in CODES},
+        "A_or_B": DerivedPredicateConfig("or(A, B)"),
+        "trigger_event": PlainPredicateConfig("TRIGGER"),
+    }
+
+
 @st.composite
 def criteria(draw: st.DrawFn) -> dict[str, str]:
     """At most one count criterion."""
@@ -56,8 +68,8 @@ def criteria(draw: st.DrawFn) -> dict[str, str]:
 
 
 @st.composite
-def look_back_tasks(draw: st.DrawFn) -> tuple[TaskExtractorConfig, float]:
-    """A task with look-backs to guaranteed prior events, and its reach in days."""
+def look_back_tasks(draw: st.DrawFn) -> tuple[TaskExtractorConfig, dict[str, float]]:
+    """A task with look-backs to guaranteed prior events, and how far each window reaches, in days."""
     wait_days = draw(st.integers(1, 10))
     target_days = draw(st.integers(1, 20))
     guaranteed = draw(st.sampled_from(sorted(IMPLIED)))
@@ -73,13 +85,13 @@ def look_back_tasks(draw: st.DrawFn) -> tuple[TaskExtractorConfig, float]:
             label=draw(st.sampled_from(NAMES)),
         ),
     }
-    reach = {"wait.end": float(wait_days), "target.end": float(wait_days + target_days)}
+    reach = {"wait": float(wait_days), "target": float(wait_days + target_days)}
     for i in range(draw(st.integers(1, 2))):
-        anchor = draw(st.sampled_from(["wait.end", "target.end"]))
+        anchor = draw(st.sampled_from(["wait", "target"]))
         prior = draw(st.sampled_from(IMPLIED[guaranteed]))
         name = f"since{i}"
         windows[name] = WindowConfig(
-            f"end <- {prior}", anchor, draw(st.booleans()), draw(st.booleans()), draw(criteria())
+            f"end <- {prior}", f"{anchor}.end", draw(st.booleans()), draw(st.booleans()), draw(criteria())
         )
         if draw(st.booleans()):
             days = draw(st.integers(1, 10))
@@ -88,12 +100,30 @@ def look_back_tasks(draw: st.DrawFn) -> tuple[TaskExtractorConfig, float]:
             windows[f"after{i}"] = WindowConfig(
                 f"{name}.start", f"start + {days}d", draw(st.booleans()), True, has
             )
-            reach[f"after{i}.end"] = reach[anchor] + days
-    predicates = {c: PlainPredicateConfig(c) for c in CODES}
-    predicates["A_or_B"] = DerivedPredicateConfig("or(A, B)")
-    predicates["trigger_event"] = PlainPredicateConfig("TRIGGER")
-    cfg = TaskExtractorConfig(predicates=predicates, trigger=EventConfig("trigger_event"), windows=windows)
-    return cfg, max(reach.values())
+            reach[f"after{i}"] = reach[anchor] + days
+    cfg = TaskExtractorConfig(predicates=predicates(), trigger=EventConfig("trigger_event"), windows=windows)
+    return cfg, reach
+
+
+def redundant_look_backs() -> tuple[TaskExtractorConfig, dict[str, float]]:
+    """Two identical look-backs, the child of the second made redundant by the child of the first.
+
+    ``after0`` asks for at least one ``C`` within a day of the event the look-back found and ``after1`` for at
+    least one within two days of that same event: the first criterion implies the second, so normalization
+    drops ``after1`` and nothing reads the third day. The raw window tree spells a three-day reach where the
+    task reaches two -- the shape that flaked this property while its expectation came from the raw tree.
+    """
+    windows = {
+        "input": WindowConfig("trigger", "start + 1h", True, True, index_timestamp="end"),
+        "wait": WindowConfig("input.end", "start + 1d", False, True, {"A_or_B": "(1, None)"}),
+        "target": WindowConfig("wait.end", "start + 1d", False, True, label="A"),
+        "since0": WindowConfig("end <- A_or_B", "wait.end", True, False),
+        "after0": WindowConfig("since0.start", "start + 1d", False, True, {"C": "(1, None)"}),
+        "since1": WindowConfig("end <- A_or_B", "wait.end", True, False),
+        "after1": WindowConfig("since1.start", "start + 2d", False, True, {"C": "(1, None)"}),
+    }
+    cfg = TaskExtractorConfig(predicates=predicates(), trigger=EventConfig("trigger_event"), windows=windows)
+    return cfg, {"wait": 1.0, "target": 2.0, "after0": 2.0, "after1": 3.0}
 
 
 def futures(rng: np.random.Generator, days: float) -> pl.DataFrame:
@@ -110,25 +140,78 @@ def futures(rng: np.random.Generator, days: float) -> pl.DataFrame:
     ).with_columns(pl.lit(None, dtype=pl.Float64).alias("numeric_value"))
 
 
+def verdicts(analysis: Analysis, events: pl.DataFrame, days: float | None = None) -> pl.DataFrame:
+    """Each replicate's (determinable, scored, label) from its future, cut at ``days`` when given."""
+    if days is not None:
+        events = events.filter(pl.col("time") <= PT + timedelta(days=days))
+    anchors = pl.DataFrame({"subject_id": list(range(N_REPLICATES)), "prediction_time": [PT] * N_REPLICATES})
+    return label_replicates(analysis.normalized, analysis.label_windows, events, anchors)
+
+
+def kept_windows(analysis: Analysis) -> set[str]:
+    """The raw windows the normalized task still holds.
+
+    Every normalized window is named for the raw windows it came from, joined by ``__``: the branch it hangs
+    under, and the twins merged into it. A raw window no normalized name mentions was dropped.
+    """
+    return {part for name in analysis.normalized.windows for part in name.split("__")}
+
+
 @SETTINGS
+@example(task=redundant_look_backs(), seed=0)
 @given(look_back_tasks(), st.integers(0, 2**31 - 1))
 def test_the_reach_of_look_backs_to_guaranteed_events_is_their_anchors(task, seed):
-    """The reach is the longest fixed-duration path, and cutting futures there changes no verdict."""
+    """The reach is the longest fixed-duration path normalization keeps, and futures cut there are exact."""
     cfg, reach = task
     try:
         analysis = analyze(cfg, MODEL)
     except ValueError as e:  # a look-back normalization cannot guarantee after the prediction time
         assume("not guaranteed" not in str(e))
         raise
+    kept = kept_windows(analysis)
+    dropped = sorted(set(reach) - kept)
+    needed = max(days for window, days in reach.items() if window in kept)
+
+    look_backs = sorted(name for name in cfg.windows if name.startswith("since"))
+    inclusivity = {(cfg.windows[n].start_inclusive, cfg.windows[n].end_inclusive) for n in look_backs}
+    event(f"look-backs: {len(look_backs)}")
+    event(f"look-back inclusivity (start, end): {sorted(inclusivity)}")
+    event(f"windows on from the event found: {sum(n.startswith('after') for n in cfg.windows)}")
+    event(f"windows dropped as redundant: {'some' if dropped else 'none'}")
     checks = any("bounding_event" in name for name in analysis.normalized.window_nodes)
     event("searches from a found event: some" if checks else "searches from a found event: none")
-    assert analysis.needed_days == reach, analysis.task_tree
-    assert required_assumptions(cfg, MODEL, generated_horizon_days=reach) == frozenset(), analysis.task_tree
 
-    events = futures(np.random.default_rng(seed), 2 * reach + 10)
-    anchors = pl.DataFrame({"subject_id": list(range(N_REPLICATES)), "prediction_time": [PT] * N_REPLICATES})
-    whole = label_replicates(analysis.normalized, analysis.label_windows, events, anchors)
-    cut = events.filter(pl.col("time") <= PT + timedelta(days=reach))
-    at_reach = label_replicates(analysis.normalized, analysis.label_windows, cut, anchors)
+    assert analysis.needed_days == needed, analysis.task_tree
+    assert required_assumptions(cfg, MODEL, generated_horizon_days=needed) == frozenset(), analysis.task_tree
+    short = required_assumptions(cfg, MODEL, generated_horizon_days=needed - 0.5)
+    assert short == {Assumption.HORIZON}, analysis.task_tree
+
+    events = futures(np.random.default_rng(seed), 2 * needed + 10)
+    whole = verdicts(analysis, events)
     event(f"scored replicates: {'some' if whole['scored'].any() else 'none'}")
-    assert at_reach.equals(whole), analysis.task_tree
+    assert verdicts(analysis, events, needed).equals(whole), analysis.task_tree
+    agrees = verdicts(analysis, events, needed - 1).equals(whole)
+    event(f"a day short of the reach: {'agrees' if agrees else 'changes a verdict'}")
+
+
+def test_a_window_dropped_as_redundant_does_not_reach():
+    """The reach covers the windows the labeler keeps, and stops short of the ones normalization drops.
+
+    ``after1`` asks for what ``after0`` already guarantees, over a longer span, so normalization drops it and
+    the labeler never reads the third day: futures cut at the reported two days give exactly the verdicts
+    whole futures give, and the third day the raw window tree spells is slack. The two days are not: cutting
+    a day short of the reach leaves part of the label window unread, and verdicts change.
+    """
+    cfg, reach = redundant_look_backs()
+    analysis = analyze(cfg, MODEL)
+    assert max(reach.values()) == 3.0
+    assert "after1" not in kept_windows(analysis)
+    assert analysis.needed_days == 2.0, analysis.task_tree
+    assert required_assumptions(cfg, MODEL, generated_horizon_days=2.0) == frozenset()
+    assert required_assumptions(cfg, MODEL, generated_horizon_days=1.9) == {Assumption.HORIZON}
+
+    events = futures(np.random.default_rng(0), 12.0)
+    whole = verdicts(analysis, events)
+    assert whole["scored"].any()
+    assert verdicts(analysis, events, 2.0).equals(whole)
+    assert not verdicts(analysis, events, 1.0).equals(whole)
