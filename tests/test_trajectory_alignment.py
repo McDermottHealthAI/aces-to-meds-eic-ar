@@ -11,11 +11,12 @@ copy of a vocabulary code's process (``MARGINAL_MIXTURE``).
 
 The world here carries more than the model's output can be: marked point processes with piecewise-constant
 rates per code (codes re-occur), coupled by a shared frailty (dependent codes), a valued code whose events
-carry a numeric value, out-of-vocabulary codes that are independent copies of a uniformly drawn vocabulary
-code's law, and, in *terminal* worlds, a ``DEATH`` code whose hazard rises after precursor codes and after
-which the stream ends. The model's output is *projected* from those streams as a perfect model would emit
-them: out-of-vocabulary codes hidden, the valued code's events as the value-bin code they fall in, the stream
-cut at the generated span, ending at death. The truth is the task's literal reading of the full stream.
+carry a numeric value, out-of-vocabulary codes whose events are those of a uniformly drawn vocabulary code in
+an *independent future of the same row* (with its own frailty and its own death), and, in *terminal* worlds,
+a ``DEATH`` code whose hazard rises after precursor codes and after which the stream ends. The model's output
+is *projected* from those streams as a perfect model would emit them: out-of-vocabulary codes hidden, the
+valued code's events as the value-bin code they fall in, the stream cut at the generated span, ending at
+death. The truth is the task's literal reading of the full stream.
 
 - the classifier must name the assumptions the task's construction implies;
 - **in-vocabulary tasks** (``test_in_vocabulary_*``): every trajectory's validity, determinability, and
@@ -53,9 +54,16 @@ from aces.config import (
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra.numpy import arrays
-from omegaconf import DictConfig, OmegaConf
 
-from aces_to_meds_eic_ar import Assumption, EncodeOptions, ModelSpec, decode, encode, required_assumptions
+from aces_to_meds_eic_ar import (
+    Assumption,
+    EncodeOptions,
+    ModelSpec,
+    decode_bundle,
+    encode,
+    infer,
+    required_assumptions,
+)
 
 HOUR_S = 3600.0
 DAY_S = 86400.0
@@ -70,9 +78,6 @@ N_PSEUDO_ROWS = int(os.environ.get("MEICAR_TEST_ROWS", 50))  # replicates of eac
 MAX_EXAMPLES = int(os.environ.get("MEICAR_TEST_EXAMPLES", 25))
 MARGINAL_DRAWS = 8
 DETERMINISTIC_ROWS = 50  # index rows in the deterministic checks, whatever the scale knobs say
-# A label window written backward from a later endpoint (``start: end - 1d``) needs the upstream labeler fix
-# for end-rooted label windows (mmcdermott/MEDS_trajectory_evaluation#46); this pins the fix branch.
-LOOKBACK_LABELS = True
 
 PROPERTY_SETTINGS = settings(
     deadline=None,
@@ -274,7 +279,10 @@ def to_aces(task: NativeTask, deco: Decoration) -> TaskExtractorConfig:
     }
     for code in sorted(task.gap_forbids | deco.extra_codes | (task.gap_bound or frozenset())):
         if code == VALUED and task.label_min is not None:
-            predicates[f"code_{code}"] = PlainPredicateConfig(code, value_min=task.label_min)
+            # the literal reading counts values at or above the bound: an inclusive ACES bound
+            predicates[f"code_{code}"] = PlainPredicateConfig(
+                code, value_min=task.label_min, value_min_inclusive=True
+            )
         else:
             predicates[f"code_{code}"] = PlainPredicateConfig(code)
 
@@ -282,7 +290,7 @@ def to_aces(task: NativeTask, deco: Decoration) -> TaskExtractorConfig:
         members = sorted(codes)
         if len(members) == 1:
             return f"code_{members[0]}"
-        if deco.sets_as_any and not (codes & deco.oov):
+        if deco.sets_as_any:
             predicates[name] = PlainPredicateConfig({"any": members})
         else:
             predicates[name] = DerivedPredicateConfig(f"or({', '.join(f'code_{c}' for c in members)})")
@@ -366,6 +374,9 @@ def to_yaml(cfg: TaskExtractorConfig) -> dict:
                 predicates[name]["value_min"] = p.value_min
             if p.value_max is not None:
                 predicates[name]["value_max"] = p.value_max
+            for flag in ("value_min_inclusive", "value_max_inclusive"):
+                if getattr(p, flag) is not None:
+                    predicates[name][flag] = getattr(p, flag)
     windows = {}
     for name, w in cfg.windows.items():
         entry = {
@@ -436,9 +447,9 @@ class World:
     Attributes:
         codes: The world's codes; the valued code (whose events carry a value, and which the model emits as
             value-bin codes) is among them, and the terminal code, when present, is last.
-        oov: Codes the model cannot emit; each is an independent process distributed as a uniformly drawn
-            vocabulary code (death's base law included, as an ordinary process: the decode draws over the
-            whole vocabulary) — an independent future of the same row, so with its own frailty draw — unless
+        oov: Codes the model cannot emit; each carries the events of a uniformly drawn vocabulary code
+            (death included: the decode draws over the whole vocabulary) in an independent future of the
+            same row, with its own frailty and its own death (the copy ends where that future ends), unless
             ``oov_copies`` says otherwise.
         rates_per_day: ``(rows, codes, bins)`` piecewise-constant rates; the terminal code's row is death's
             *base* hazard.
@@ -482,50 +493,65 @@ class World:
         return [c for c in self.codes if c != VALUED] + (VALUE_VOCABULARY if VALUED in self.codes else [])
 
     @property
+    def terminals(self) -> list[str]:
+        """The terminal codes the model is told about (what a trajectory ends at)."""
+        return [TERMINAL] if self.terminal else []
+
+    @property
     def independent_oov(self) -> bool:
         """Whether every out-of-vocabulary code is an independent uniform copy (the mixture assumption)."""
         return not self.oov_copies
 
-    def sample(self, n: int, horizon_days: float, rng: np.random.Generator) -> list[list[Event]]:
-        """``n`` streams per row over ``(0, horizon]``: sorted ``(day, code, value)`` lists, ``row * n + i``.
+    def _future(self, row: int, horizon_days: float, rng: np.random.Generator) -> list[Event]:
+        """One future of a row over ``(0, horizon]`` in the vocabulary's codes, ending at its death.
 
         In a terminal world, death is drawn given the stream's code events (its hazard multiplied from each
         code's first occurrence on) and the stream is cut there, the death event last.
         """
-        streams: list[list[Event]] = []
         lo = self.bin_edges_days[:-1]
         hi = np.minimum(self.bin_edges_days[1:], horizon_days)
+        theta = self.frailty[row]
+        z = rng.gamma(1 / theta, theta) if theta > 1e-3 else 1.0
+        events: list[Event] = []
+        for code in self.non_terminal:
+            rates = self.rates_per_day[row, self.codes.index(code)]
+            for b in range(len(lo)):
+                if hi[b] <= lo[b]:
+                    continue
+                k = rng.poisson(z * rates[b] * (hi[b] - lo[b]))
+                values = rng.uniform(*VALUE_RANGE, k) if code == VALUED else [None] * k
+                events.extend(
+                    (float(t), code, v) for t, v in zip(rng.uniform(lo[b], hi[b], k), values, strict=True)
+                )
+        events.sort(key=lambda e: e[0])
+        if self.terminal:
+            t_death = self.death_time(row, events, rng)
+            if t_death <= horizon_days:
+                events = [e for e in events if e[0] < t_death] + [(t_death, TERMINAL, None)]
+        return events
+
+    def sample(self, n: int, horizon_days: float, rng: np.random.Generator) -> list[list[Event]]:
+        """``n`` streams per row over ``(0, horizon]``: sorted ``(day, code, value)`` lists, ``row * n + i``.
+
+        An out-of-vocabulary code's events are a uniformly drawn vocabulary code's events in an independent
+        future of the same row (so they end where that future ends), cut again at this stream's own death; an
+        ``oov_copies`` code's events are its source's own events.
+        """
+        streams: list[list[Event]] = []
         for row in range(self.n_rows):
-            theta = self.frailty[row]
             for _ in range(n):
-                z = rng.gamma(1 / theta, theta) if theta > 1e-3 else 1.0
-                events: list[Event] = []
-                drawn = {x: int(rng.integers(len(self.codes))) for x in self.oov}
-                for code in [*self.non_terminal, *self.oov]:
+                events = self._future(row, horizon_days, rng)
+                t_death = next((t for t, c, _ in events if c == TERMINAL), float("inf"))
+                extra: list[Event] = []
+                for code in self.oov:
                     if code in (self.oov_copies or {}):
-                        continue  # emitted as a copy of its source's events below
-                    if code in self.oov:  # an independent future of this row: its own frailty, a drawn law
-                        z_code = rng.gamma(1 / theta, theta) if theta > 1e-3 else 1.0
-                        rates = self.rates_per_day[row, drawn[code]]
-                    else:
-                        z_code, rates = z, self.rates_per_day[row, self.codes.index(code)]
-                    for b in range(len(lo)):
-                        if hi[b] <= lo[b]:
-                            continue
-                        k = rng.poisson(z_code * rates[b] * (hi[b] - lo[b]))
-                        values = rng.uniform(*VALUE_RANGE, k) if code == VALUED else [None] * k
-                        events.extend(
-                            (float(t), code, v)
-                            for t, v in zip(rng.uniform(lo[b], hi[b], k), values, strict=True)
-                        )
-                for copy_code, source in (self.oov_copies or {}).items():
-                    events.extend((t, copy_code, None) for t, c, _ in events if c == source)
-                events.sort(key=lambda e: e[0])
-                if self.terminal:
-                    t_death = self.death_time(row, events, rng)
-                    if t_death <= horizon_days:
-                        events = [e for e in events if e[0] < t_death] + [(t_death, TERMINAL, None)]
-                streams.append(events)
+                        source = self.oov_copies[code]
+                        extra.extend((t, code, None) for t, c, _ in events if c == source)
+                        continue
+                    drawn = self.codes[int(rng.integers(len(self.codes)))]
+                    other = self._future(row, horizon_days, rng)
+                    extra.extend((t, code, None) for t, c, _ in other if c == drawn and t < t_death)
+                streams.append(sorted([*events, *extra], key=lambda e: e[0]))
         return streams
 
     def death_time(self, row: int, events: list[Event], rng: np.random.Generator) -> float:
@@ -551,11 +577,22 @@ class World:
 
 @dataclass(frozen=True)
 class Verdict:
-    """A trajectory's literal reading of the task."""
+    """A trajectory's literal reading of the task.
 
-    valid: bool
+    Attributes:
+        determinable: The label window resolves (its gap and its bound occur on the stream).
+        valid: Every criterion holds (read regardless of determinability).
+        label: The label: positive only when determinable and valid.
+    """
+
     determinable: bool
+    valid: bool
     label: bool
+
+    @property
+    def scored(self) -> bool:
+        """Whether the trajectory counts toward the decoded probability."""
+        return self.determinable and self.valid
 
 
 def literal_verdict(task: NativeTask, deco: Decoration, events: list[Event]) -> Verdict:
@@ -586,7 +623,7 @@ def literal_verdict(task: NativeTask, deco: Decoration, events: list[Event]) -> 
     else:
         found = first(task.bound, gap_end)
         if found is None:
-            return Verdict(valid, False, False)
+            return Verdict(False, valid, False)
         end = found
     valid &= all(count_holds(count(c, gap_end, end), b) for c, b in deco.target_constraints)
     if task.death_conditioning == "survives":
@@ -594,7 +631,7 @@ def literal_verdict(task: NativeTask, deco: Decoration, events: list[Event]) -> 
     elif task.death_conditioning == "dies":
         valid &= count(TERMINAL, gap_end, end) >= 1
     label = any(gap_end < t <= end and task.matches_label(c, v) for t, c, v in events)
-    return Verdict(valid, valid, valid and label)
+    return Verdict(True, valid, valid and label)
 
 
 def stream_frame(
@@ -738,7 +775,7 @@ def decorations(draw, task: NativeTask, world: World) -> Decoration:
         input_constraints=draw(st.booleans()),
         shadow_gap=draw(st.booleans()),
         vacuous_target_constraint=draw(st.booleans()),
-        lookback_label=LOOKBACK_LABELS and draw(st.booleans()),
+        lookback_label=draw(st.booleans()),
         trailing_window=draw(st.booleans()),
         criteria_on_sibling=bool(task.gap_hours or task.gap_bound) and draw(st.booleans()),
         gap_constraints=gap_constraints,
@@ -749,12 +786,8 @@ def decorations(draw, task: NativeTask, world: World) -> Decoration:
 
 @st.composite
 def cases(draw, *, with_oov: bool, temporal: bool) -> tuple[World, NativeTask, Decoration]:
-    """A world, a task of the requested shape, and a decoration.
-
-    Mixture worlds are not terminal: the decode splices a stand-in code's events from a donor sample without
-    cutting them at the recipient's death, which the pinned ``test_marginal_splice_is_cut_at_death`` covers.
-    """
-    world = draw(worlds(with_oov=with_oov, terminal=False if with_oov else None))
+    """A world (terminal or not), a task of the requested shape, and a decoration."""
+    world = draw(worlds(with_oov=with_oov))
     gap: GapKind = draw(st.sampled_from(["none", "temporal", "event"]))
     task = draw(native_tasks(world, gap=gap, temporal=temporal))
     return world, task, draw(decorations(task, world))
@@ -800,19 +833,18 @@ def run_round_trip(
     streams = [world.sample(n_rows, task.horizon_days, rng) for _ in range(N_FILES)]
     index = pl.DataFrame({"subject_id": pseudo_ids, "prediction_time": [T0] * n_pseudo})
     cfg = to_aces(task, deco)
-    model = ModelSpec(Path("model"), metadata={"vocabulary": world.vocabulary})
+    model = ModelSpec(
+        Path("model"), metadata={"vocabulary": world.vocabulary, "terminal_codes": world.terminals}
+    )
     options = EncodeOptions(n_samples=N_FILES, marginal_draws=MARGINAL_DRAWS)
     with tempfile.TemporaryDirectory() as tmp:
-        criteria_fp = Path(tmp) / "task.yaml"
-        OmegaConf.save(DictConfig(to_yaml(cfg)), criteria_fp)
-        bundle = Path(tmp) / "bundle"
-        encode(cfg, model, index, options=options, criteria_fp=criteria_fp).write(bundle)
+        bundle = infer(encode(cfg, model, options), index).write(Path(tmp) / "bundle")
         (bundle / "trajectories").mkdir()
         for f, file_streams in enumerate(streams):
             stream_frame(file_streams, pseudo_ids, T0, frozenset(world.oov), generated).write_parquet(
                 bundle / "trajectories" / f"{f}.parquet"
             )
-        scores = decode(bundle, index).sort("subject_id")
+        scores = decode_bundle(bundle, index).sort("subject_id")
     verdicts = [
         [literal_verdict(task, deco, file_streams[p]) for file_streams in streams] for p in range(n_pseudo)
     ]
@@ -822,40 +854,36 @@ def run_round_trip(
 def check_classifier(world: World, task: NativeTask, deco: Decoration, generated: float | None = None):
     """The library's classifier must name the assumptions the construction implies."""
     generated = task.horizon_days if generated is None else generated
-    model = ModelSpec(Path("model"), metadata={"vocabulary": world.vocabulary})
+    model = ModelSpec(
+        Path("model"), metadata={"vocabulary": world.vocabulary, "terminal_codes": world.terminals}
+    )
     got = required_assumptions(to_aces(task, deco), model, generated_horizon_days=generated)
     expected = expected_assumptions(task, deco, world, generated)
     assert got == expected, f"classifier says {got}, construction implies {expected}\ntask: {task}\n{deco}"
 
 
 def check_exact(world: World, task: NativeTask, deco: Decoration, n_rows: int = N_PSEUDO_ROWS) -> None:
-    """Per index row, the counts of valid, determinable, and positive trajectories must match exactly.
+    """Per index row, the counts of determinable, scored, and positive trajectories must match exactly.
 
-    An unresolved label window leaves a trajectory out of the decode's denominator either way, so validity is
-    only compared among trajectories whose label window resolves (the library reports the others as invalid
-    when a later window hangs off the label window, and as undeterminable otherwise).
+    The library's ``n_determinable`` counts the trajectories whose label window resolves, ``n_valid`` those
+    that are determinable and satisfy every criterion (the scored ones), and ``n_positive`` the scored ones
+    labeled positive; the literal reading of the same streams must agree on all three.
     """
     check_classifier(world, task, deco)
     scores, verdicts = run_round_trip(world, task, deco, n_rows=n_rows)
     got = []
-    for n, n_valid, n_det, n_pos in scores.select(
-        "n_trajectories", "n_valid", "n_determinable", "n_positive"
+    for n, n_det, n_valid, n_pos in scores.select(
+        "n_trajectories", "n_determinable", "n_valid", "n_positive"
     ).iter_rows():
-        # the library may label each trajectory several times (replicates); compare per-trajectory fractions
-        k = n // N_FILES
-        assert n == k * N_FILES, f"{n} labelings of {N_FILES} trajectories"
-        got.append((n_valid / k, n_det / k, n_pos / k))
+        assert n == N_FILES, f"{n} labelings of {N_FILES} trajectories"
+        got.append((n_det, n_valid, n_pos))
     expected = [
-        (
-            sum(v.valid and v.determinable for v in vs) + (g[0] - sum(v.determinable for v in vs)),
-            sum(v.determinable for v in vs),
-            sum(v.label for v in vs),
-        )
-        for vs, g in zip(verdicts, got, strict=True)
+        (sum(v.determinable for v in vs), sum(v.scored for v in vs), sum(v.label for v in vs))
+        for vs in verdicts
     ]
     mismatches = [(i, g, e) for i, (g, e) in enumerate(zip(got, expected, strict=True)) if g != e]
     assert not mismatches, (
-        f"{len(mismatches)} of {len(expected)} index rows disagree (valid, determinable, positive); "
+        f"{len(mismatches)} of {len(expected)} index rows disagree (determinable, scored, positive); "
         f"first: pseudo-row {mismatches[0][0] + 1} library={mismatches[0][1]} literal={mismatches[0][2]}"
         f"\ntask: {task}\nrendering: {deco}"
     )
@@ -868,9 +896,9 @@ def pooled(
     out = []
     for row in range(world.n_rows):
         chunk = [v for vs in verdicts[row * n : (row + 1) * n] for v in vs]
-        truth_det = sum(v.determinable for v in chunk)
+        truth_det = sum(v.scored for v in chunk)
         rows = scores.slice(row * n, n)
-        lib_det = int(rows["n_determinable"].sum())
+        lib_det = int(rows["n_valid"].sum())
         if truth_det < 50 or lib_det < 50:
             out.append((float("nan"), float("nan"), float("nan")))
             continue
@@ -1021,13 +1049,12 @@ def test_marginal_mixture_is_needed():
     check_marginal(independent, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the marginal splice takes a donor sample's events past the recipient's death, where nothing is "
-    "observable: 'C0 or death before the first X0' resolves on events the record never shows",
-)
 def test_marginal_splice_is_cut_at_death():
-    """An out-of-vocabulary bound in a terminal world: the stand-in's events must end with the record."""
+    """An out-of-vocabulary bound in a terminal world: the stand-in's events must end with the record.
+
+    The stand-in's events are taken from a donor sample; those past the recipient's death would resolve "C0 or
+    death before the first X0" on events the record never shows, so they are cut there.
+    """
     world = fixed_world({"C0": 0.01, "C1": 0.01, TERMINAL: 0.01}, oov=["X0"])
     task = NativeTask(frozenset({"C0", TERMINAL}), gap_hours=0, bound=frozenset({"X0"}))
     check_marginal(world, task, PLAIN, n_rows=DETERMINISTIC_ROWS)
@@ -1057,6 +1084,8 @@ def test_marginal_splice_is_cut_at_death():
 def test_required_assumptions_of_known_tasks(task: NativeTask, expected):
     """The classifier names what each canonical task needs."""
     world = fixed_world({"C0": 0.1, "C1": 0.1, VALUED: 0.1, TERMINAL: 0.01}, oov=["X0"])
-    model = ModelSpec(Path("model"), metadata={"vocabulary": world.vocabulary})
+    model = ModelSpec(
+        Path("model"), metadata={"vocabulary": world.vocabulary, "terminal_codes": world.terminals}
+    )
     got = required_assumptions(to_aces(task, PLAIN), model, generated_horizon_days=task.horizon_days)
     assert got == expected

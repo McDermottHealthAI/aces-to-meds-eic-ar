@@ -21,7 +21,6 @@ dependencies = [
   "es-aces>=0.7.3",
   "hydra-core~=1.3.2",
   "meds~=0.4.1",
-  "meds-trajectory-evaluation",
   "numpy>=2.5.2",
   "omegaconf",
   "polars",
@@ -34,7 +33,6 @@ ACES_to_MEDS_EIC_AR_decode = "aces_to_meds_eic_ar.__main__:decode_cli"
 
 [tool.uv.sources]
 aces-relaxations = { git = "https://github.com/McDermottHealthAI/aces-relaxations.git" }
-meds-trajectory-evaluation = { git = "https://github.com/mmcdermott/MEDS_trajectory_evaluation", rev = "end-rooted-label-window" }
 
 [tool.setuptools.package-data]
 aces_to_meds_eic_ar = ["configs/*.yaml"]
@@ -65,7 +63,6 @@ docs = []
 addopts = [
   "--color=yes",
   "--doctest-modules",
-  "--ignore=docs",
   "--ignore=AGENTS.md",
   "--ignore=CONTRIBUTORS.md",
   "--doctest-glob=*.md",

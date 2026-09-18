@@ -2,7 +2,7 @@
 
 import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -10,10 +10,19 @@ from unittest.mock import patch
 import polars as pl
 import pytest
 from aces.config import TaskExtractorConfig
-from aces_relaxations import print_ACES, relax
+from aces_relaxations import normalize, print_ACES
 from omegaconf import DictConfig, OmegaConf
 
-from aces_to_meds_eic_ar.model import ModelSpec
+from aces_to_meds_eic_ar import (
+    DecodeOptions,
+    EncodeOptions,
+    FrameOracle,
+    ModelSpec,
+    TrajectoryQuery,
+    decode,
+    encode,
+    infer,
+)
 
 SAMPLE_VOCABULARY = [
     "ICU_ADMISSION",
@@ -83,17 +92,26 @@ def _setup_doctest_namespace(
     doctest_namespace.update(
         {
             "datetime": datetime,
+            "timedelta": timedelta,
             "tempfile": tempfile,
             "Path": Path,
             "json": json,
             "patch": patch,
             "pl": pl,
             "DictConfig": DictConfig,
-            "relax": relax,
+            "normalize": normalize,
+            "encode": encode,
+            "infer": infer,
+            "decode": decode,
+            "EncodeOptions": EncodeOptions,
+            "DecodeOptions": DecodeOptions,
+            "FrameOracle": FrameOracle,
+            "TrajectoryQuery": TrajectoryQuery,
             "sample_task_criteria_fp": sample_task_criteria_fp,
             "sample_ACES_cfg": sample_ACES_cfg,
             "sample_model": sample_model,
             "ModelSpec": ModelSpec,
+            "TaskExtractorConfig": TaskExtractorConfig,
             "print_ACES": print_ACES,
         }
     )

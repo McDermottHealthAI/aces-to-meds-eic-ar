@@ -1,38 +1,33 @@
-"""Decode sampled trajectories into MEDS-style predictions over the index.
+"""Decode: evaluate an encoded task's query against sampled trajectories, and attach the predictions.
 
-The inference runner fills the bundle's ``trajectories/`` directory with one parquet per sampled
-trajectory index (``0.parquet``, ``1.parquet``, ...; split subdirectories are allowed), each holding
-every index row's sampled future as MEDS-like events:
-
-    subject_id | prediction_time | time | code | numeric_value
-
-Each trajectory is labeled with the bundle's relaxed configuration via
-``MEDS_trajectory_evaluation.label_trajectories`` — conditions included: a trajectory violating an
-inclusion/exclusion criterion is *invalid* and rejected; one that cannot resolve the label window
-within its generated span is *undeterminable*. The decoded probability per row is
-
-    P = positives / (valid and determinable trajectories),
-
-with the acceptance and determinability rates reported alongside. A row whose every trajectory is
-rejected abstains (null probability and predicted value) — it is flagged, not fabricated.
+The decode step is nothing but the evaluation of the evaluable query
+(:func:`~aces_to_meds_eic_ar.expression.evaluate`) against an :class:`~aces_to_meds_eic_ar.expression.Oracle`
+of sampled futures: for a bundle a runner filled, the parquets under its ``trajectories/``. The file-level
+wrapper :func:`decode_bundle` reads a bundle directory, scores it, and joins the probabilities onto the index
+in the ``meds-evaluation`` prediction schema, carrying the per-row trajectory counts alongside. A row none of
+whose trajectories could be scored *abstains*: null probability and predicted value, flagged by the counts.
 """
 
-import copy
-import json
-import warnings
+from __future__ import annotations
+
+import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import polars as pl
-from aces.config import DerivedPredicateConfig
-from aces.types import ToEventWindowBounds
-from aces_relaxations import MARGINAL_CODE, predicate_expr
-from aces_relaxations.predicates import ANY_EVENT
-from MEDS_trajectory_evaluation.ACES_config_evaluation.label import label_trajectories
 
-from .encode import EncodeOptions, to_model_query
-from .model import ModelSpec
-from .query import ARQuery, load_bundled_task
+from .encode import EncodedTask, Query
+from .expression import (
+    COUNT_COLUMNS,
+    N_TRAJECTORIES,
+    QUERY_FILENAME,
+    BundleOracle,
+    DecodeOptions,
+    TrajectoryQuery,
+    evaluate,
+)
+from .infer import INDEX_FILENAME, TASKS_DIRNAME
 from .schema import (
     INDEX_COLUMNS,
     PREDICTED_BOOLEAN_PROBABILITY,
@@ -40,215 +35,169 @@ from .schema import (
     validate_index,
 )
 
-TRAJECTORIES_DIRNAME = "trajectories"
+if TYPE_CHECKING:
+    from .expression import Oracle
 
-N_TRAJECTORIES = "n_trajectories"
-N_VALID = "n_valid"
-N_DETERMINABLE = "n_determinable"
-N_POSITIVE = "n_positive"
+logger = logging.getLogger(__name__)
 
 
-def trajectory_files(trajectories_dir: str | Path) -> list[Path]:
-    """The trajectory parquets of a directory (recursively; sorted), one file per sample index."""
-    return sorted(Path(trajectories_dir).rglob("*.parquet"))
+def _query(query: TrajectoryQuery | Query | EncodedTask) -> TrajectoryQuery:
+    return query if isinstance(query, TrajectoryQuery) else query.query
 
 
-def referenced_predicates(relaxed_cfg) -> set[str]:
-    """The plain predicates the relaxed configuration's windows actually use (labels and criteria).
+def score(
+    query: TrajectoryQuery | Query | EncodedTask, outputs: Oracle, options: DecodeOptions | None = None
+) -> pl.DataFrame:
+    """Evaluates the query against sampled futures: per row, the trajectory counts and the probability.
 
-    That is the criteria, the label, and the bounding events of event-bounded windows. The trigger is not
-    among them: after the task is re-rooted at the prediction time it only selects the cohort, which the
-    index already did.
+    See :func:`~aces_to_meds_eic_ar.expression.evaluate`; this accepts the query in any of its forms.
+    """
+    return evaluate(_query(query), outputs, options)
+
+
+def decode(
+    query: TrajectoryQuery | Query | EncodedTask, outputs: Oracle, options: DecodeOptions | None = None
+) -> np.ndarray:
+    """Evaluates an evaluable query against the model's raw outputs: one probability per output row.
+
+    Args:
+        query: The query, as a :class:`~aces_to_meds_eic_ar.expression.TrajectoryQuery`, a
+            :class:`~aces_to_meds_eic_ar.encode.Query` read from ``query.json``, or the
+            :class:`~aces_to_meds_eic_ar.encode.EncodedTask` itself.
+        outputs: The sampled futures (a :class:`~aces_to_meds_eic_ar.expression.BundleOracle`, or any oracle).
+        options: Numerical options.
+
+    Returns:
+        ``(N,)`` probabilities, row-aligned with ``outputs.index``; NaN where no trajectory could be scored.
 
     Examples:
-        >>> from aces_relaxations import strip_to_relevant_windows
-        >>> sorted(referenced_predicates(strip_to_relevant_windows(sample_ACES_cfg)))
-        ['death', 'icu_admission', 'icu_discharge']
+        >>> encoded = encode(sample_ACES_cfg, sample_model)
+        >>> pt = datetime(2020, 1, 1)
+        >>> def future(subject, *events):
+        ...     return pl.DataFrame({
+        ...         "subject_id": [subject] * len(events), "prediction_time": [pt] * len(events),
+        ...         "time": [pt + timedelta(days=d) for d, _ in events], "code": [c for _, c in events],
+        ...     })
+        >>> samples = [
+        ...     pl.concat([future(1, (2.0, "MEDS_DEATH")), future(2, (1.5, "LAB"))]),
+        ...     pl.concat([future(1, (3.0, "ICU_DISCHARGE")), future(2, (0.5, "LAB"))]),
+        ... ]
+        >>> decode(encoded, FrameOracle(samples))
+        array([0.5, nan])
     """
-    names: set[str] = set()
-    for window in relaxed_cfg.windows.values():
-        names.update(window.has)
-        if window.label:
-            names.add(window.label)
-    for node in relaxed_cfg.window_nodes.values():
-        bound = getattr(node, "endpoint_expr", None)
-        if isinstance(bound, ToEventWindowBounds) and not bound.end_event.lstrip("-").startswith("_RECORD"):
-            names.add(bound.end_event.lstrip("-"))
-    plain: set[str] = set()
-    for name in names:
-        if name == ANY_EVENT:
-            continue
-        if isinstance(relaxed_cfg.predicates[name], DerivedPredicateConfig):
-            plain.update(predicate_expr(relaxed_cfg, name).leaves)
-        else:
-            plain.add(name)
-    return plain
+    scores = score(query, outputs, options)
+    probabilities = scores[PREDICTED_BOOLEAN_PROBABILITY].to_numpy().astype(float)
+    n_nan = int(np.isnan(probabilities).sum())
+    if n_nan:
+        logger.warning(
+            "%d of %d rows decoded to NaN: none of their sampled futures could be scored (the label window "
+            "never resolved, or every future failed a criterion). attach_predictions leaves them abstaining.",
+            n_nan,
+            probabilities.size,
+        )
+    return probabilities
 
 
-def marginal_predicate_names(relaxed_cfg) -> list[str]:
-    """The plain predicates carrying the out-of-vocabulary marginal sentinel that labeling actually uses."""
-    used = referenced_predicates(relaxed_cfg)
-    return sorted(
-        name
-        for name, pred in relaxed_cfg.plain_predicates.items()
-        if pred.code == MARGINAL_CODE and name in used
-    )
-
-
-def marginal_sentinel(name: str) -> str:
-    """The code the spliced events standing in for a marginal predicate carry."""
-    return f"{MARGINAL_CODE}{name}"
-
-
-def label_trajectory_samples(
-    trajectory_fps: list[Path],
-    relaxed_cfg,
-    index_filter: pl.DataFrame | None = None,
-    vocabulary: list[str] | None = None,
-    seed: int = 0,
-    marginal_draws: int = 8,
-) -> pl.DataFrame:
-    """Labels every trajectory sample with the relaxed configuration and aggregates per index row.
-
-    Out-of-vocabulary predicates carrying the marginal sentinel are assumed IID with the vocabulary: an
-    out-of-vocabulary predicate is an *independent* process distributed as a uniformly drawn vocabulary
-    code (the assumption the MOTOR converter makes). Each trajectory sample is labeled under
-    ``marginal_draws`` independent code draws; for each draw, the drawn code's events are taken from an
-    **independent sample** of the same index row (another trajectory file), relabeled with a sentinel
-    code, spliced into the sample being labeled, and the predicate is pointed at that sentinel. Taking
-    the events from another sample is what makes the predicate independent of the sample's own events —
-    substituting the sample's own events of the drawn code would tie the predicate to that code's
-    occurrences (e.g. "``C`` before the first ``X``" would be certain whenever ``X`` draws ``C``). Every
-    (sample, draw) labeling counts as one replicate in the aggregation. Because the decoded probability
-    is a double expectation — over trajectories and over the unknown code — and trajectory sampling is by
-    far the expensive step, extra code draws per trajectory cheaply shrink the code-draw
-    (within-trajectory) variance component: Var = between/N + within/(N*K). Labeling cost scales with
-    ``marginal_draws`` only when the windows actually use a marginal predicate (an out-of-vocabulary
-    trigger does not count: it plays no part after the prediction time).
+def task_dir(bundle_dir: str | Path, task: str | None = None) -> Path:
+    """The directory holding a bundle task's ``query.json`` and ``index.parquet``.
 
     Args:
-        trajectory_fps: One parquet per sampled trajectory.
-        relaxed_cfg: The relaxed (future-only, re-rooted) task configuration.
-        index_filter: When given, each trajectory frame is restricted to these
-            ``(subject_id, prediction_time)`` rows before labeling (a multi-task bundle's shared
-            trajectories cover the union index; a task only pays to label its own rows).
-        vocabulary: The codes marginal predicates are drawn from; required when the configuration
-            carries any marginal predicate.
-        seed: The RNG seed for the marginal code draws.
-        marginal_draws: Code substitutions per trajectory sample (ignored without marginal
-            predicates).
+        bundle_dir: The bundle directory.
+        task: The task name, for a multi-task bundle.
 
-    Returns:
-        One row per ``(subject_id, prediction_time)`` with counts (``n_trajectories``, ``n_valid``,
-        ``n_determinable``, ``n_positive``) and ``predicted_boolean_probability`` (null when no
-        trajectory was valid and determinable).
+    Raises:
+        FileNotFoundError: If ``bundle_dir`` is not a directory.
+        ValueError: If ``task`` is missing for a multi-task bundle, or names no task of it.
+
+    Examples:
+        >>> tmp = tempfile.TemporaryDirectory()
+        >>> bundle = Path(tmp.name)
+        >>> for name in ("a", "b"):
+        ...     _ = encode(sample_ACES_cfg, sample_model).write_query(bundle / "tasks" / name)
+        >>> task_dir(bundle, "a").relative_to(bundle)
+        PosixPath('tasks/a')
+        >>> task_dir(bundle)
+        Traceback (most recent call last):
+            ...
+        ValueError: ... holds several tasks; pass task= one of ['a', 'b'].
+        >>> task_dir(bundle, "c")
+        Traceback (most recent call last):
+            ...
+        ValueError: No task 'c' in ...; its tasks are ['a', 'b'].
+        >>> tmp.cleanup()
     """
-    marginals = marginal_predicate_names(relaxed_cfg)
-    if marginals and not vocabulary:
-        raise ValueError(
-            f"Predicates {marginals} carry the marginal sentinel but no vocabulary was provided to "
-            "draw their substitute codes from."
-        )
-    n_draws = max(int(marginal_draws), 1) if marginals else 1
-    rng = np.random.default_rng(seed)
-    frames = []
-    for fp in trajectory_fps:
-        traj = pl.read_parquet(fp)
-        if index_filter is not None:
-            traj = traj.join(index_filter.select(INDEX_COLUMNS), on=INDEX_COLUMNS, how="semi")
-        frames.append(traj)
-    if marginals and len(frames) < 2:
-        warnings.warn(
-            "A single trajectory sample offers no independent sample to take a marginal predicate's events "
-            "from; falling back to the sample's own events, which ties the predicate to the drawn code.",
-            stacklevel=2,
-        )
-    per_sample = []
-    for i, traj in enumerate(frames):
-        draws = {
-            name: rng.choice(len(vocabulary), size=n_draws, replace=n_draws > len(vocabulary))
-            for name in marginals
-        }
-        for k in range(n_draws):
-            # ACES accumulates into each window bound's offset on every query, so a config reused
-            # across calls silently shifts its windows; label each replicate with a fresh deep copy.
-            cfg_ik = copy.deepcopy(relaxed_cfg)
-            spliced = [traj]
-            for m, name in enumerate(marginals):
-                code = str(vocabulary[draws[name][k]])
-                donor = frames[(i + 1 + k + m) % len(frames)] if len(frames) > 1 else traj
-                copied = donor.filter(pl.col("code") == code).with_columns(
-                    pl.lit(marginal_sentinel(name)).alias("code")
-                )
-                spliced.append(copied.select(traj.columns))
-                cfg_ik.plain_predicates[name].code = marginal_sentinel(name)
-            labels = label_trajectories(pl.concat(spliced) if marginals else traj, cfg_ik)
-            per_sample.append(labels.with_columns(pl.lit(i * n_draws + k).alias("sample_id")))
-    all_labels = pl.concat(per_sample)
-
-    determinable = pl.col("valid") & pl.col("determinable").fill_null(False)
-    return (
-        all_labels.group_by(INDEX_COLUMNS, maintain_order=True)
-        .agg(
-            pl.len().alias(N_TRAJECTORIES),
-            pl.col("valid").sum().alias(N_VALID),
-            determinable.sum().alias(N_DETERMINABLE),
-            (determinable & pl.col("label").fill_null(False)).sum().alias(N_POSITIVE),
-        )
-        .with_columns(
-            pl.when(pl.col(N_DETERMINABLE) > 0)
-            .then(pl.col(N_POSITIVE) / pl.col(N_DETERMINABLE))
-            .alias(PREDICTED_BOOLEAN_PROBABILITY)
-        )
-    )
+    bundle_dir = Path(bundle_dir)
+    if not bundle_dir.is_dir():
+        raise FileNotFoundError(f"Expected a bundle directory; got {bundle_dir}.")
+    query_dir = bundle_dir if task is None else bundle_dir / TASKS_DIRNAME / task
+    if not (query_dir / QUERY_FILENAME).is_file():
+        tasks_dir = bundle_dir / TASKS_DIRNAME
+        names = sorted(d.name for d in tasks_dir.iterdir() if d.is_dir()) if tasks_dir.is_dir() else []
+        if task is None and names:
+            raise ValueError(f"{bundle_dir} holds several tasks; pass task= one of {names}.")
+        if task is not None:
+            raise ValueError(f"No task '{task}' in {bundle_dir}; its tasks are {names}.")
+    return query_dir
 
 
-def parse_inference_output(
-    inference_output: str | Path, options: EncodeOptions | None = None
+def score_bundle(
+    bundle_dir: str | Path, options: DecodeOptions | None = None, task: str | None = None
 ) -> pl.DataFrame:
-    """Scores a completed generation bundle: trajectories labeled with the re-derived relaxed config.
+    """Scores a completed generation bundle: the query evaluated against its trajectories, per row.
 
     Args:
-        inference_output: The bundle directory after generation — it must contain the encode-time
-            ``task_criteria.yaml`` + ``query.json`` and a ``trajectories/`` directory.
-        options: Encode options used to re-derive the relaxed configuration; defaults to the options
-            recorded in ``query.json``.
+        bundle_dir: The bundle directory after generation: it holds the ``query.json`` the encode step wrote
+            (under ``tasks/<task>/`` for a multi-task bundle) and the ``trajectories/`` the runner filled.
+        options: Numerical options.
+        task: The task name, for a multi-task bundle (only its rows are labeled).
 
     Returns:
-        A dataframe with the index columns, per-row trajectory counts, and
-        ``predicted_boolean_probability`` (null where every trajectory was rejected).
-    """
-    bundle = Path(inference_output)
-    query = ARQuery.read(bundle)
-    task_cfg = load_bundled_task(bundle)
-    metadata = json.loads((bundle / "metadata.json").read_text())
-    model = ModelSpec(Path(metadata.get("model_dir", ".")), metadata={"vocabulary": None})
-    # the bundled config was NOT vocabulary-restricted; re-apply the recorded reduction
-    if options is None:
-        options = EncodeOptions(
-            n_samples=query.n_samples,
-            marginal_draws=getattr(query, "marginal_draws", 8),
-            unmatched=query.unmatched,
-            quantized_values=query.quantized_values,
-            remove_post_label_windows=query.remove_post_label_windows,
-        )
-    vocab_fp = bundle / "vocabulary.json"
-    if vocab_fp.is_file():
-        model = ModelSpec(model.model_dir, metadata={"vocabulary": json.loads(vocab_fp.read_text())})
-    _, relaxed = to_model_query(task_cfg, model, options)
+        A dataframe with the index columns, the trajectory counts, and ``predicted_boolean_probability``, one
+        row per ``(subject_id, prediction_time)`` the trajectories cover (the task's rows, for a multi-task
+        bundle).
 
-    fps = trajectory_files(bundle / TRAJECTORIES_DIRNAME)
-    if not fps:
-        raise FileNotFoundError(f"No trajectory parquets under {bundle / TRAJECTORIES_DIRNAME}.")
-    vocabulary = model.vocabulary
-    return label_trajectory_samples(fps, relaxed, vocabulary=sorted(vocabulary) if vocabulary else None)
+    Examples:
+        >>> encoded = encode(sample_ACES_cfg, sample_model)
+        >>> index = pl.DataFrame({"subject_id": [1], "prediction_time": [datetime(2020, 1, 1)]})
+        >>> pt = datetime(2020, 1, 1)
+        >>> sample = pl.DataFrame({
+        ...     "subject_id": [1, 1], "prediction_time": [pt, pt],
+        ...     "time": [pt + timedelta(days=1.5), pt + timedelta(days=2)], "code": ["LAB", "MEDS_DEATH"],
+        ... })
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     out = infer(encoded, index).write(tmp)
+        ...     (out / "trajectories").mkdir()
+        ...     sample.write_parquet(out / "trajectories" / "0.parquet")
+        ...     scores = score_bundle(out)
+        >>> scores.select("subject_id", "n_trajectories", "n_valid", "predicted_boolean_probability").row(0)
+        (1, 1, 1, 1.0)
+    """
+    bundle_dir = Path(bundle_dir)
+    query_dir = task_dir(bundle_dir, task)
+    query = Query.read(query_dir)
+    index_filter = None if task is None else pl.read_parquet(query_dir / INDEX_FILENAME)
+    oracle = BundleOracle.of_bundle(bundle_dir, index_filter)
+    return score(query, oracle, options)
 
 
 def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: float = 0.5) -> pl.DataFrame:
     """Joins per-row scores onto the index, thresholding into predicted labels.
 
-    Rows the model abstains on (every trajectory rejected) keep null probability and null predicted
-    value; rows with no score at all (no trajectories were generated for them) raise.
+    Rows the model abstains on (no trajectory could be scored) keep a null probability and a null predicted
+    value; rows with no trajectories at all raise.
+
+    Args:
+        index_df: The validated index dataframe.
+        scores: A dataframe with the index columns, the trajectory counts, and
+            ``predicted_boolean_probability``.
+        threshold: Probabilities at or above this value are predicted ``True``.
+
+    Returns:
+        The index with the counts, ``predicted_boolean_probability`` and ``predicted_boolean_value`` appended.
+
+    Raises:
+        ValueError: If ``scores`` is missing columns, has duplicate or extra rows, or some index row has no
+            trajectories.
 
     Examples:
         >>> index = pl.DataFrame({
@@ -258,35 +207,43 @@ def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: 
         >>> scores = pl.DataFrame({
         ...     "subject_id": [1, 2],
         ...     "prediction_time": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
-        ...     "n_trajectories": [4, 4], "n_valid": [4, 0], "n_determinable": [3, 0],
-        ...     "n_positive": [2, 0],
+        ...     "n_trajectories": [4, 4], "n_determinable": [3, 0], "n_valid": [3, 0], "n_positive": [2, 0],
         ...     "predicted_boolean_probability": [2 / 3, None],
         ... })
         >>> attach_predictions(index, scores).select(
-        ...     "subject_id", "predicted_boolean_probability", "predicted_boolean_value", "n_determinable"
+        ...     "subject_id", "predicted_boolean_probability", "predicted_boolean_value", "n_valid"
         ... )
         shape: (2, 4)
-        ┌────────────┬───────────────────────────────┬─────────────────────────┬────────────────┐
-        │ subject_id ┆ predicted_boolean_probability ┆ predicted_boolean_value ┆ n_determinable │
-        │ ---        ┆ ---                           ┆ ---                     ┆ ---            │
-        │ i64        ┆ f64                           ┆ bool                    ┆ i64            │
-        ╞════════════╪═══════════════════════════════╪═════════════════════════╪════════════════╡
-        │ 1          ┆ 0.666667                      ┆ true                    ┆ 3              │
-        │ 2          ┆ null                          ┆ null                    ┆ 0              │
-        └────────────┴───────────────────────────────┴─────────────────────────┴────────────────┘
+        ┌────────────┬───────────────────────────────┬─────────────────────────┬─────────┐
+        │ subject_id ┆ predicted_boolean_probability ┆ predicted_boolean_value ┆ n_valid │
+        │ ---        ┆ ---                           ┆ ---                     ┆ ---     │
+        │ i64        ┆ f64                           ┆ bool                    ┆ i64     │
+        ╞════════════╪═══════════════════════════════╪═════════════════════════╪═════════╡
+        │ 1          ┆ 0.666667                      ┆ true                    ┆ 3       │
+        │ 2          ┆ null                          ┆ null                    ┆ 0       │
+        └────────────┴───────────────────────────────┴─────────────────────────┴─────────┘
         >>> attach_predictions(index.head(1), scores.head(0))
         Traceback (most recent call last):
             ...
         ValueError: 1 index row(s) have no trajectories at all.
+        >>> attach_predictions(index, scores.drop("n_valid"))
+        Traceback (most recent call last):
+            ...
+        ValueError: Scores are missing required columns: ['n_valid'].
     """
+    required = [*INDEX_COLUMNS, *COUNT_COLUMNS, PREDICTED_BOOLEAN_PROBABILITY]
+    missing = [c for c in required if c not in scores.columns]
+    if missing:
+        raise ValueError(f"Scores are missing required columns: {missing}.")
     n_duplicates = len(scores) - scores.select(INDEX_COLUMNS).n_unique()
     if n_duplicates:
         raise ValueError(f"Scores have {n_duplicates} duplicate ({', '.join(INDEX_COLUMNS)}) row(s).")
+    scores = scores.select(required)
     n_extra = len(scores.join(index_df, on=INDEX_COLUMNS, how="anti"))
     if n_extra:
         raise ValueError(f"{n_extra} score row(s) are not in the index.")
     joined = index_df.join(scores, on=INDEX_COLUMNS, how="left", maintain_order="left")
-    n_missing = joined[N_TRAJECTORIES].null_count()
+    n_missing = int((joined[N_TRAJECTORIES].fill_null(0) == 0).sum())
     if n_missing:
         raise ValueError(f"{n_missing} index row(s) have no trajectories at all.")
     return joined.with_columns(
@@ -296,24 +253,61 @@ def attach_predictions(index_df: pl.DataFrame, scores: pl.DataFrame, threshold: 
     )
 
 
-def decode(
-    inference_output: str | Path,
-    index_df: pl.DataFrame,
+def decode_bundle(
+    bundle_dir: str | Path,
+    index_df: pl.DataFrame | None = None,
     threshold: float = 0.5,
-    options: EncodeOptions | None = None,
+    options: DecodeOptions | None = None,
+    task: str | None = None,
 ) -> pl.DataFrame:
     """Decodes a completed generation bundle into MEDS-style predictions over the index.
 
     Args:
-        inference_output: The bundle directory after generation.
-        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows generation ran over.
+        bundle_dir: The bundle directory after generation (``query.json`` + ``trajectories/``).
+        index_df: The ``(subject_id, prediction_time[, boolean_value])`` rows generation ran over; by default
+            the bundle's own ``index.parquet`` (the task's, for a multi-task bundle).
         threshold: Probabilities at or above this value are predicted ``True``.
-        options: Overrides for the re-derived relaxed configuration.
+        options: Numerical options.
+        task: The task name, for a multi-task bundle.
 
     Returns:
-        The index with per-row trajectory counts, ``predicted_boolean_probability``, and
-        ``predicted_boolean_value`` (nulls where the model abstained).
+        The index with the per-row trajectory counts, ``predicted_boolean_probability``, and
+        ``predicted_boolean_value`` appended (nulls where the model abstained).
+
+    Raises:
+        ValueError: If the index is malformed, some index row has no trajectories, or ``task`` is missing for
+            a multi-task bundle (or names no task of it).
+
+    Examples:
+        >>> encoded = encode(sample_ACES_cfg, sample_model)
+        >>> pt = datetime(2020, 1, 1)
+        >>> index = pl.DataFrame({
+        ...     "subject_id": [1, 2], "prediction_time": [pt, pt], "boolean_value": [True, False],
+        ... })
+        >>> sample = pl.DataFrame({
+        ...     "subject_id": [1, 2], "prediction_time": [pt, pt],
+        ...     "time": [pt + timedelta(days=2), pt + timedelta(days=3)],
+        ...     "code": ["MEDS_DEATH", "ICU_DISCHARGE"],
+        ... })
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     out = infer(encoded, index).write(tmp)
+        ...     (out / "trajectories").mkdir()
+        ...     sample.write_parquet(out / "trajectories" / "0.parquet")
+        ...     predictions = decode_bundle(out)
+        >>> predictions.select("subject_id", "boolean_value", "predicted_boolean_probability", "n_valid")
+        shape: (2, 4)
+        ┌────────────┬───────────────┬───────────────────────────────┬─────────┐
+        │ subject_id ┆ boolean_value ┆ predicted_boolean_probability ┆ n_valid │
+        │ ---        ┆ ---           ┆ ---                           ┆ ---     │
+        │ i64        ┆ bool          ┆ f64                           ┆ u32     │
+        ╞════════════╪═══════════════╪═══════════════════════════════╪═════════╡
+        │ 1          ┆ true          ┆ 1.0                           ┆ 1       │
+        │ 2          ┆ false         ┆ 0.0                           ┆ 1       │
+        └────────────┴───────────────┴───────────────────────────────┴─────────┘
     """
+    bundle_dir = Path(bundle_dir)
+    if index_df is None:
+        index_df = pl.read_parquet(task_dir(bundle_dir, task) / INDEX_FILENAME)
     index_df = validate_index(index_df)
-    scores = parse_inference_output(inference_output, options)
+    scores = score_bundle(bundle_dir, options, task)
     return attach_predictions(index_df, scores, threshold)

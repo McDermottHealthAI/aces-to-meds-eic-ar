@@ -41,7 +41,8 @@ def validate_index(index_df: pl.DataFrame) -> pl.DataFrame:
 
     Returns:
         The dataframe restricted to the index columns (and the label column, if present), with the label cast
-        to boolean.
+        to boolean and ``prediction_time`` normalized to a naive microsecond datetime (``Datetime("us")``, the
+        MEDS timestamp type); a time-zone-aware ``prediction_time`` is converted to UTC first.
 
     Raises:
         ValueError: If a required column is missing, ``prediction_time`` is not a datetime, or the index has
@@ -72,6 +73,29 @@ def validate_index(index_df: pl.DataFrame) -> pl.DataFrame:
         ╞════════════╪═════════════════════╡
         │ 1          ┆ 2020-01-01 00:00:00 │
         └────────────┴─────────────────────┘
+
+    A time-zone-aware ``prediction_time`` becomes the naive UTC time, and other time units become
+    microseconds:
+
+        >>> noon_in_new_york = pl.Series([datetime(2020, 1, 1, 12)]).dt.replace_time_zone("America/New_York")
+        >>> validate_index(pl.DataFrame({"subject_id": [1], "prediction_time": noon_in_new_york}))
+        shape: (1, 2)
+        ┌────────────┬─────────────────────┐
+        │ subject_id ┆ prediction_time     │
+        │ ---        ┆ ---                 │
+        │ i64        ┆ datetime[μs]        │
+        ╞════════════╪═════════════════════╡
+        │ 1          ┆ 2020-01-01 17:00:00 │
+        └────────────┴─────────────────────┘
+        >>> for unit in ("ms", "ns"):
+        ...     times = pl.Series([datetime(2020, 1, 1, 12)]).cast(pl.Datetime(unit))
+        ...     index = validate_index(pl.DataFrame({"subject_id": [1], "prediction_time": times}))
+        ...     print(index.schema["prediction_time"], index["prediction_time"].to_list())
+        Datetime(time_unit='us', time_zone=None) [datetime.datetime(2020, 1, 1, 12, 0)]
+        Datetime(time_unit='us', time_zone=None) [datetime.datetime(2020, 1, 1, 12, 0)]
+
+    Malformed indexes raise:
+
         >>> validate_index(pl.DataFrame({"subject_id": [1]}))
         Traceback (most recent call last):
             ...
@@ -91,10 +115,14 @@ def validate_index(index_df: pl.DataFrame) -> pl.DataFrame:
     if missing:
         raise ValueError(f"Index is missing required columns: {missing}.")
 
-    if not isinstance(index_df.schema[PREDICTION_TIME], pl.Datetime):
-        raise ValueError(
-            f"Index column '{PREDICTION_TIME}' must be a datetime; got {index_df.schema[PREDICTION_TIME]}."
-        )
+    time_dtype = index_df.schema[PREDICTION_TIME]
+    if not isinstance(time_dtype, pl.Datetime):
+        raise ValueError(f"Index column '{PREDICTION_TIME}' must be a datetime; got {time_dtype}.")
+    if time_dtype != pl.Datetime("us"):
+        prediction_time = pl.col(PREDICTION_TIME)
+        if time_dtype.time_zone is not None:
+            prediction_time = prediction_time.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+        index_df = index_df.with_columns(prediction_time.cast(pl.Datetime("us")))
 
     n_duplicates = len(index_df) - index_df.select(INDEX_COLUMNS).n_unique()
     if n_duplicates:
