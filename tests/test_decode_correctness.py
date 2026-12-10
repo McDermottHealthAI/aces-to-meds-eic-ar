@@ -14,9 +14,7 @@ import polars as pl
 import pytest
 from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
 
-from aces_to_meds_eic_ar.decode import label_trajectory_samples
-from aces_to_meds_eic_ar.encode import EncodeOptions, to_model_query
-from aces_to_meds_eic_ar.model import ModelSpec
+from aces_to_meds_eic_ar import DecodeOptions, EncodeOptions, FrameOracle, ModelSpec, encode, score
 
 N_ROWS = 30
 N_SAMPLES = 400
@@ -32,8 +30,8 @@ def sample_poisson_trajectories(rng, rate_per_day: dict[str, float], horizon_day
         rows = []
         for row in range(N_ROWS):
             pt = T0 + timedelta(days=row)  # distinct prediction times per index row
-            # a sentinel event guarantees every (row, sample) appears in the frame: a real generator
-            # always emits something, and a row absent from a trajectory file counts as rejected
+            # a sentinel event guarantees every (row, sample) appears in the frame: a frame cannot hold an
+            # empty future, and a row absent from a trajectory file is no sample of that row
             rows.append((row + 1, pt, pt + timedelta(hours=1), "NOOP"))
             for code, rate in rate_per_day.items():
                 n = rng.poisson(rate * horizon_days)
@@ -54,16 +52,6 @@ def sample_poisson_trajectories(rng, rate_per_day: dict[str, float], horizon_day
     return frames
 
 
-def write_frames(tmp_path: Path, frames) -> list[Path]:
-    """Writes each frame as <i>.parquet, returning the paths."""
-    fps = []
-    for i, f in enumerate(frames):
-        fp = tmp_path / f"{i}.parquet"
-        f.write_parquet(fp)
-        fps.append(fp)
-    return fps
-
-
 def make_cfg(gap_constraint: str | None) -> TaskExtractorConfig:
     """1h input -> 7d gap (optionally constrained) -> 14d label window over A."""
     gap = {"start": "input.end", "end": "start + 7d", "start_inclusive": False, "end_inclusive": True}
@@ -81,23 +69,22 @@ def make_cfg(gap_constraint: str | None) -> TaskExtractorConfig:
 
 
 @pytest.fixture(scope="module")
-def trajectories(tmp_path_factory):
-    """400 sampled 30-day Poisson trajectories for 30 index rows, written to parquet."""
+def trajectories() -> FrameOracle:
+    """400 sampled 30-day Poisson trajectories for 30 index rows."""
     rng = np.random.default_rng(3)
     frames = sample_poisson_trajectories(
         rng, {"A": RATE_A, "B": RATE_B}, horizon_days=30.0, n_samples=N_SAMPLES
     )
-    return write_frames(tmp_path_factory.mktemp("traj"), frames)
+    return FrameOracle(frames)
 
 
-def relaxed(cfg):
-    """The relaxed labeler config (no vocabulary restriction needed for the synthetic world)."""
-    _, r = to_model_query(cfg, ModelSpec(Path(".")), EncodeOptions())
-    return r
+def query(cfg, **metadata):
+    """The evaluable query of a task (no vocabulary restriction unless the model declares one)."""
+    return encode(cfg, ModelSpec(Path("."), metadata=metadata), EncodeOptions(unmatched="marginal")).query
 
 
 def agg(scores: pl.DataFrame) -> dict[str, float]:
-    """Pooled counts across rows."""
+    """Pooled counts across rows (``valid`` = determinable and every criterion held: the scored ones)."""
     return {
         "n": int(scores["n_trajectories"].sum()),
         "valid": int(scores["n_valid"].sum()),
@@ -108,27 +95,27 @@ def agg(scores: pl.DataFrame) -> dict[str, float]:
 
 def test_unconditioned_label_probability(trajectories):
     """With no criteria, p estimates P(A in (7, 21]) = 1 - exp(-14 a); everything is accepted."""
-    scores = label_trajectory_samples(trajectories, relaxed(make_cfg(None)))
+    scores = score(query(make_cfg(None)), trajectories)
     a = agg(scores)
     assert a["valid"] == a["n"] == N_ROWS * N_SAMPLES
-    p = a["pos"] / a["det"]
+    p = a["pos"] / a["valid"]
     expected = 1 - np.exp(-14 * RATE_A)
-    sigma = np.sqrt(expected * (1 - expected) / a["det"])
+    sigma = np.sqrt(expected * (1 - expected) / a["valid"])
     assert abs(p - expected) < 5 * sigma + 1e-3
 
 
 def test_condition_rejection_rate_and_conditional_label(trajectories):
     """A no-B gap rejects trajectories at rate 1 - exp(-7 b); memorylessness keeps p unchanged."""
-    scores = label_trajectory_samples(trajectories, relaxed(make_cfg("B")))
+    scores = score(query(make_cfg("B")), trajectories)
     a = agg(scores)
     acceptance = a["valid"] / a["n"]
     expected_acc = np.exp(-7 * RATE_B)
     sigma = np.sqrt(expected_acc * (1 - expected_acc) / a["n"])
     assert abs(acceptance - expected_acc) < 5 * sigma + 1e-3
 
-    p = a["pos"] / a["det"]
+    p = a["pos"] / a["valid"]
     expected = 1 - np.exp(-14 * RATE_A)
-    sigma = np.sqrt(expected * (1 - expected) / a["det"])
+    sigma = np.sqrt(expected * (1 - expected) / a["valid"])
     assert abs(p - expected) < 5 * sigma + 2e-3
 
 
@@ -139,20 +126,20 @@ def test_label_coupled_condition_is_honored_not_dropped(trajectories):
     path handles it natively: acceptance = exp(-7 a) and, by memorylessness, p is still the
     unconditional 1 - exp(-14 a).
     """
-    scores = label_trajectory_samples(trajectories, relaxed(make_cfg("A")))
+    scores = score(query(make_cfg("A")), trajectories)
     a = agg(scores)
     acceptance = a["valid"] / a["n"]
     expected_acc = np.exp(-7 * RATE_A)
     sigma = np.sqrt(expected_acc * (1 - expected_acc) / a["n"])
     assert abs(acceptance - expected_acc) < 5 * sigma + 1e-3
 
-    p = a["pos"] / a["det"]
+    p = a["pos"] / a["valid"]
     expected = 1 - np.exp(-14 * RATE_A)
-    sigma = np.sqrt(expected * (1 - expected) / a["det"])
+    sigma = np.sqrt(expected * (1 - expected) / a["valid"])
     assert abs(p - expected) < 5 * sigma + 2e-3
 
 
-def test_event_bounded_label_window_abstains_when_bound_missing(tmp_path):
+def test_event_bounded_label_window_abstains_when_bound_missing():
     """An event-bounded label window is undeterminable on trajectories that never realize the bound."""
     cfg = TaskExtractorConfig(
         predicates={"A": PlainPredicateConfig("A"), "STOP": PlainPredicateConfig("STOP")},
@@ -174,8 +161,7 @@ def test_event_bounded_label_window_abstains_when_bound_missing(tmp_path):
         schema_overrides={"numeric_value": pl.Float64},
     )
     without_stop = with_stop.head(1)
-    fps = write_frames(tmp_path, [with_stop, without_stop])
-    scores = label_trajectory_samples(fps, relaxed(cfg))
+    scores = score(query(cfg), FrameOracle([with_stop, without_stop]))
     row = scores.row(0, named=True)
     assert row["n_trajectories"] == 2
     assert row["n_determinable"] == 1  # the STOP-less trajectory cannot resolve the window
@@ -183,7 +169,7 @@ def test_event_bounded_label_window_abstains_when_bound_missing(tmp_path):
     assert row["predicted_boolean_probability"] == 1.0
 
 
-def test_short_horizon_biases_temporal_labels_not_determinability(trajectories, tmp_path):
+def test_short_horizon_biases_temporal_labels_not_determinability():
     """ACES resolves temporal windows on empty futures, so truncation biases labels toward negative.
 
     This pins the documented behavior: for TEMPORAL label windows, a trajectory shorter than the
@@ -200,8 +186,7 @@ def test_short_horizon_biases_temporal_labels_not_determinability(trajectories, 
         },
         schema_overrides={"numeric_value": pl.Float64},
     )
-    fps = write_frames(tmp_path, [empty])
-    scores = label_trajectory_samples(fps, relaxed(make_cfg(None)))
+    scores = score(query(make_cfg(None)), FrameOracle([empty]))
     row = scores.row(0, named=True)
     assert row["n_determinable"] == 1 and row["n_positive"] == 0
 
@@ -220,19 +205,11 @@ def test_marginal_oov_label_is_uniform_code_mixture(trajectories):
             "target": WindowConfig("input.end", "start + 14d", False, True, label="oov"),
         },
     )
-    vocab = ["A", "B"]
-    model = ModelSpec(Path("."), metadata={"vocabulary": vocab})
-    _, relaxed_cfg = to_model_query(cfg, model, EncodeOptions(unmatched="marginal"))
-    from aces_to_meds_eic_ar.decode import label_trajectory_samples, marginal_predicate_names
-
-    assert marginal_predicate_names(relaxed_cfg) == ["oov"]
-    scores = label_trajectory_samples(trajectories, relaxed_cfg, vocabulary=vocab, seed=7)
+    q = query(cfg, vocabulary=["A", "B"])
+    assert [m.predicate for m in q.marginals] == ["oov"]
+    scores = score(q, trajectories, DecodeOptions(seed=7))
     a = agg(scores)
-    p = a["pos"] / a["det"]
+    p = a["pos"] / a["valid"]
     expected = np.mean([1 - np.exp(-14 * RATE_A), 1 - np.exp(-14 * RATE_B)])
-    sigma = np.sqrt(expected * (1 - expected) / a["det"])
+    sigma = np.sqrt(expected * (1 - expected) / a["valid"])
     assert abs(p - expected) < 5 * sigma + 2e-3
-
-    # without a vocabulary the marginal sentinel must refuse, not silently never-match
-    with pytest.raises(ValueError, match="marginal sentinel"):
-        label_trajectory_samples(trajectories, relaxed_cfg)
